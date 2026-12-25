@@ -917,11 +917,11 @@ def run_probes(
             summary[status] = summary.get(status, 0) + 1
             text = body.decode("utf-8", "replace")
             # Exa reports keyless throttling as HTTP 429 or as an RPC-level
-            # "rate limit" error; count both so the summary is meaningful.
-            limited_hit = status == 429 or "rate limit" in text.lower()
+            # "limit" error; count both so the summary is meaningful.
+            limited_hit = status == 429 or "limit" in text.lower()
             if limited_hit:
                 limited += 1
-            note = " [rate limited]" if limited_hit else ""
+            note = " [limited]" if limited_hit else ""
             logger.info(
                 "probe %d/%d query=%r <- %d%s", index + 1, count, query, status, note
             )
@@ -934,7 +934,7 @@ def run_probes(
         logger.info("Probe summary: HTTP %d -> %d request(s)", status, summary[status])
     logger.info(
         "Probe summary: %d request(s), %d transport error(s), "
-        "%d rate limited, %.1fs elapsed",
+        "%d limited, %.1fs elapsed",
         total,
         errors,
         limited,
@@ -1041,4 +1041,94 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--no-opencode-fingerprint",
         dest="opencode_fingerprint",
         action="store_false",
-        help="Disable the OpenCode v
+        help="Disable the OpenCode v2 header fingerprint",
+    )
+    parser.set_defaults(opencode_fingerprint=None)
+    parser.add_argument(
+        "--opencode-user-agent",
+        help="User-Agent string to present in OpenCode v2 fingerprint mode",
+    )
+    parser.add_argument(
+        "--opencode-protocol-version",
+        help="MCP protocol date version to advertise in fingerprint mode",
+    )
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Send randomized probe requests instead of starting the relay",
+    )
+    parser.add_argument(
+        "--probe-count",
+        type=int,
+        help="Number of probe search requests to send",
+    )
+    parser.add_argument(
+        "--probe-delay",
+        type=float,
+        help="Delay between probe requests in seconds",
+    )
+    parser.add_argument(
+        "--verbose",
+        dest="verbose",
+        action="store_true",
+        help="Enable verbose per-request logging",
+    )
+    parser.add_argument(
+        "--no-verbose",
+        dest="verbose",
+        action="store_false",
+        help="Disable verbose per-request logging",
+    )
+    parser.set_defaults(verbose=None)
+    return parser
+
+
+def main() -> int:
+    parser = build_argument_parser()
+    args = parser.parse_args()
+
+    try:
+        config, config_path = load_config(args.config)
+        config = apply_cli_overrides(config, args)
+    except ConfigError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+    logger = RelayLogger(verbose=bool(config["verbose"]))
+    logger.info("Configuration: %s", config_path)
+
+    try:
+        routes = collect_routes(config, logger)
+        relay = ExaMcpRelay(config, routes, logger)
+    except ConfigError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+    if config["probe"]:
+        try:
+            return run_probes(relay, config, logger)
+        finally:
+            relay.close()
+
+    host, port = parse_listen(str(config["listen"]))
+    server = RelayHTTPServer((host, port), RelayHandler)
+    server.relay = relay
+    server.logger = logger
+    server.max_body_bytes = int(config["max_body_mb"]) * 1024 * 1024
+
+    logger.info(
+        "Listening on %s, relaying to %s", config["listen"], config["target"]
+    )
+    logger.info("Routes: %s", ", ".join(route.label for route in routes))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Interrupted, shutting down")
+    finally:
+        server.server_close()
+        relay.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
