@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
-Supports an optional OpenCode v2 client fingerprint mode and a probe
-mode that fires randomized requests at the upstream to study its
-rate-limiting behavior.
-
 """
 
 from __future__ import annotations
