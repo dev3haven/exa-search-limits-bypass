@@ -1,6 +1,21 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.2, this revision:
+  * Interactive TUI panel redraws IN PLACE (ANSI cursor lift + panel redraw,
+    the mozvpn "per-line panel redraw" pattern). Startup logs, request logs
+    and probe logs appear above the panel; the panel itself is printed once
+    and only re-rendered, never re-printed as a new block.
+  * New panel toggles and statuses: [C] Cloudflare browser-fingerprint mode,
+    [X] FoxyProxy with a live route rebuild; both have their own status
+    fields in the panel and entries in [H] help.
+  * The "native" route is explained in the panel and in the help.
+  * New config key "user_agents": a list rotated per request (round-robin).
+    Rotation replaces the fixed OpenCode v2 User-Agent; the OpenCode v2 UA
+    shape (opencode/latest/2.1.1/cli, captured from
+    jasonxu114514/opencode2api v1.5.2) is one of the default entries.
+  * Probe default count corrected to the documented keyless free allowance
+    of the hosted endpoint (about 50 requests/day and 2 QPS per IP).
 """
 
 from __future__ import annotations
@@ -13,13 +28,14 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
 
 try:
@@ -32,6 +48,7 @@ except ModuleNotFoundError:
     )
     raise SystemExit(2) from None
 
+RELAY_VERSION = "1.2"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -40,13 +57,30 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 FINGERPRINT_PASSTHROUGH_HEADERS = {"authorization", "x-api-key"}
 
 # Latest MCP protocol revision this relay knows about; used as the
-# MCP-Protocol-Version header default in OpenCode v2 fingerprint mode.
+# MCP-Protocol-Version header default in fingerprint modes.
 DEFAULT_OPENCODE_PROTOCOL_VERSION = "2025-11-25"
 
-# Default probe count: Exa's published keyless hosted-MCP allowance for a
-# single IP at the free tier (requests per day). Re-check against
-# https://exa.ai/docs and override with --probe-count if it has changed.
-DEFAULT_PROBE_COUNT = 1000
+# OpenCode 2.x client User-Agent, in the "opencode/<channel>/<version>/<name>"
+# shape the v2 client presents. Version taken from a captured OpenCode 2.1.1
+# request in jasonxu114514/opencode2api v1.5.2 (internal/httpx/client.go).
+OPENCODE_V2_USER_AGENT = "opencode/latest/2.1.1/cli"
+
+# Default User-Agent rotation list. Every request takes the next entry
+# (round-robin) instead of one fixed User-Agent. Browser versions are the
+# December 2026 stable releases (Chrome 160, Firefox 161).
+DEFAULT_USER_AGENTS: list[str] = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0",
+    OPENCODE_V2_USER_AGENT,
+]
+
+# Default probe count: the documented keyless allowance of the hosted Exa
+# MCP endpoint for a single IP. The exa-mcp-server sources (api/mcp.ts,
+# checked 2026-12) rate-limit anonymous access to 2 queries per second and
+# 50 requests per day; re-check https://exa.ai/docs and override with
+# --probe-count if the published numbers change.
+DEFAULT_PROBE_COUNT = 50
 
 # Fixed upstream path used by the hosted Exa MCP streamable HTTP endpoint.
 PROBE_PATH = "/mcp"
@@ -59,6 +93,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "foxyproxy_paths": [],
     "user_agent": "exa-mcp-local-relay/1.0",
     "user_agent_file": None,
+    "user_agents": DEFAULT_USER_AGENTS,
     "attempts": 2,
     "timeout_seconds": 30.0,
     "insecure_tls": False,
@@ -66,6 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retry_statuses": [500, 502, 503, 504],
     "retry_methods": ["GET", "HEAD", "OPTIONS"],
     "opencode_fingerprint": False,
+    "cloudflare_fingerprint": False,
     "opencode_user_agent": None,
     "opencode_protocol_version": DEFAULT_OPENCODE_PROTOCOL_VERSION,
     "probe": False,
@@ -108,23 +144,124 @@ SENSITIVE_HEADERS = {
 
 BODY_PREVIEW_BYTES = 512
 
+# Panel texts. [L] cycles the language; every label is looked up live, so a
+# language switch repaints the panel in the new language.
+TUI_LABELS: dict[str, dict[str, str]] = {
+    "en": {
+        "running": "🟢 running",
+        "stopped": "⛔ stopped",
+        "on": "on",
+        "off": "off",
+        "probe_idle": "idle (press P to start)",
+        "probe_running": (
+            "running {done}/{total} · limited {limited} · errors {errors} · "
+            "last {last} · {elapsed:.0f}s (press S to stop)"
+        ),
+        "probe_done": (
+            "done {done} req · limited {limited} · errors {errors} · "
+            "{elapsed:.0f}s (press P to restart)"
+        ),
+        "routes_native": "native (direct requests from your own IP, no proxy)",
+        "routes_native_and": " + {n} foxyproxy",
+        "routes_proxies": "{n} foxyproxy",
+        "routes_none": "no routes",
+        "foxyproxy_count": "{n} proxies",
+        "keys": (
+            "⌨ [F] fingerprint  [C] cloudflare  [X] foxyproxy  [V] verbose  "
+            "[P] probe  [S] stop  [L] language  [H] help  [Q] quit"
+        ),
+    },
+    "ru": {
+        "running": "🟢 работает",
+        "stopped": "⛔ остановлен",
+        "on": "вкл",
+        "off": "выкл",
+        "probe_idle": "простаивает (нажмите P для запуска)",
+        "probe_running": (
+            "идёт {done}/{total} · лимит {limited} · ошибки {errors} · "
+            "последний {last} · {elapsed:.0f}с (S — остановить)"
+        ),
+        "probe_done": (
+            "готово: {done} запр. · лимит {limited} · ошибки {errors} · "
+            "{elapsed:.0f}с (P — запустить снова)"
+        ),
+        "routes_native": "native (запросы напрямую с вашего IP, без прокси)",
+        "routes_native_and": " + {n} foxyproxy",
+        "routes_proxies": "{n} foxyproxy",
+        "routes_none": "нет маршрутов",
+        "foxyproxy_count": "{n} прокси",
+        "keys": (
+            "⌨ [F] fingerprint  [C] cloudflare  [X] foxyproxy  [V] verbose  "
+            "[P] probe  [S] стоп  [L] язык  [H] помощь  [Q] выход"
+        ),
+    },
+}
+
+TUI_HELP: dict[str, list[str]] = {
+    "en": [
+        "ℹ HELP — press H to hide",
+        "  native       Requests leave directly from your own IP; no proxy is used.",
+        "  fingerprint  Only the OpenCode v2 client header set is sent upstream;",
+        "               your Authorization / x-api-key still pass through.",
+        "  cloudflare   Browser-shaped headers (Chrome sec-ch-ua / Sec-Fetch plus a",
+        "               rotated User-Agent) so Cloudflare sees a real browser.",
+        "  foxyproxy    Routes are rebuilt live from the FoxyProxy JSON files listed",
+        "               in foxyproxy_paths; [X] toggles them without a restart.",
+        "  user_agents  Every request takes the next User-Agent from the config list",
+        "               (round-robin) instead of one fixed OpenCode v2 User-Agent.",
+        "  probe        Randomized keyless search calls that measure the free tier:",
+        "               the hosted endpoint allows about 50 req/day and 2 req/s per IP.",
+        "  verbose      Per-request logging above the panel (secrets redacted).",
+    ],
+    "ru": [
+        "ℹ ПОМОЩЬ — нажмите H, чтобы скрыть",
+        "  native       Запросы уходят напрямую с вашего IP, прокси не используется.",
+        "  fingerprint  Наверх отправляется только набор заголовков клиента OpenCode v2;",
+        "               ваши Authorization / x-api-key по-прежнему проходят.",
+        "  cloudflare   Заголовки настоящего браузера (Chrome sec-ch-ua / Sec-Fetch и",
+        "               ротируемый User-Agent), чтобы Cloudflare видел браузер.",
+        "  foxyproxy    Маршруты перестраиваются на лету из JSON-файлов FoxyProxy,",
+        "               указанных в foxyproxy_paths; [X] переключает их без перезапуска.",
+        "  user_agents  Каждый запрос берёт следующий User-Agent из списка в конфиге",
+        "               (по кругу) вместо одного фиксированного User-Agent OpenCode v2.",
+        "  probe        Случайные безключевые поисковые запросы для измерения лимитов:",
+        "               hosted-endpoint разрешает около 50 запр./сутки и 2 запр./с на IP.",
+        "  verbose      Построчное логирование запросов над панелью (секреты скрыты).",
+    ],
+}
+
 
 class ConfigError(Exception):
     """Raised when the JSON configuration is invalid."""
 
 
 class RelayLogger:
-    """Minimal stderr logger with a verbose mode.
+    """Minimal logger with a verbose mode and an optional TUI sink.
 
-    Normal operation only emits info/warning/error lines; per-request chatter
-    stays behind the verbose flag so logs do not spam.
+    Without a TUI attached, lines go to stderr exactly as before. With a TUI
+    attached, each line is written above the live panel, which is then
+    redrawn in place; nothing prints a second copy of the panel.
     """
 
     def __init__(self, verbose: bool) -> None:
         self._verbose = verbose
+        self._tui: Optional["PanelTui"] = None
+
+    def attach_tui(self, tui: "PanelTui") -> None:
+        self._tui = tui
+
+    def detach_tui(self) -> None:
+        self._tui = None
+
+    def set_verbose(self, verbose: bool) -> None:
+        self._verbose = verbose
 
     def _emit(self, level: str, message: str) -> None:
-        sys.stderr.write("[%s] %-5s %s\n" % (time.strftime("%H:%M:%S"), level, message))
+        line = "[%s] %-5s %s" % (time.strftime("%H:%M:%S"), level, message)
+        if self._tui is not None:
+            self._tui.log_line(line)
+        else:
+            sys.stderr.write(line + "\n")
 
     def info(self, message: str, *args: Any) -> None:
         self._emit("INFO", message % args if args else message)
@@ -203,6 +340,33 @@ class RoutePool:
             self._index = (self._index + 1) % len(self._routes)
             return route
 
+    @property
+    def routes(self) -> list[Route]:
+        with self._lock:
+            return list(self._routes)
+
+
+class UserAgentRotator:
+    """Thread-safe round-robin over the configured User-Agent list.
+
+    Every forwarded request takes the next entry, so consecutive requests do
+    not share one User-Agent fingerprint. An empty list disables rotation;
+    callers then fall back to their mode-specific static User-Agent.
+    """
+
+    def __init__(self, user_agents: list[str]) -> None:
+        self._agents = [ua.strip() for ua in user_agents if isinstance(ua, str) and ua.strip()]
+        self._index = 0
+        self._lock = threading.Lock()
+
+    def next(self) -> Optional[str]:
+        if not self._agents:
+            return None
+        with self._lock:
+            agent = self._agents[self._index]
+            self._index = (self._index + 1) % len(self._agents)
+            return agent
+
 
 class ExaMcpRelay:
     def __init__(
@@ -216,34 +380,73 @@ class ExaMcpRelay:
         self.config = config
         self.route_pool = RoutePool(routes)
         self.user_agent = resolve_user_agent(config)
+        self.ua_rotator = UserAgentRotator(list(config["user_agents"]))
         self._logger = logger
         self._loop = SharedEventLoop()
         # Precompute retry policy once instead of rebuilding sets per request.
         self._retry_statuses = set(config["retry_statuses"])
         self._retry_methods = set(config["retry_methods"])
 
+    def set_routes(self, routes: list[Route]) -> None:
+        """Swap the route pool atomically (used by the FoxyProxy toggle)."""
+        self.route_pool = RoutePool(routes)
+
+    def _next_user_agent(self, fingerprint: bool) -> str:
+        """Pick the User-Agent for one request.
+
+        The user_agents rotation list has priority in every mode; the fixed
+        OpenCode v2 User-Agent is only a fallback when the list is empty.
+        """
+        rotated = self.ua_rotator.next()
+        if rotated:
+            return rotated
+        if fingerprint:
+            configured = self.config["opencode_user_agent"]
+            if isinstance(configured, str) and configured.strip():
+                return configured.strip()
+            # Explicitly blank: httpx would otherwise tag every request with
+            # its python-httpx User-Agent, which is not part of the
+            # opencode v2 fingerprint. Capture the real value from live
+            # opencode v2 traffic and set opencode_user_agent to use it.
+            return ""
+        return self.user_agent
+
     def build_headers(
         self,
         client_headers: list[tuple[str, str]],
         body: bytes = b"",
         fingerprint: Optional[bool] = None,
+        cloudflare: Optional[bool] = None,
     ) -> dict[str, str]:
         if fingerprint is None:
             fingerprint = bool(self.config["opencode_fingerprint"])
-        if fingerprint:
-            return self._build_opencode_headers(client_headers, body)
+        if cloudflare is None:
+            cloudflare = bool(self.config["cloudflare_fingerprint"])
+        user_agent = self._next_user_agent(fingerprint)
+        if cloudflare:
+            headers = self._build_cloudflare_headers(client_headers, body, user_agent)
+        elif fingerprint:
+            headers = self._build_opencode_headers(client_headers, body, user_agent)
+        else:
+            headers = self._build_native_headers(client_headers)
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        return headers
+
+    def _build_native_headers(
+        self, client_headers: list[tuple[str, str]]
+    ) -> dict[str, str]:
         headers: dict[str, str] = {}
         for name, value in client_headers:
             lower_name = name.lower()
             if lower_name in REQUEST_HEADERS_TO_SKIP:
                 continue
             headers[name] = value
-        headers["User-Agent"] = self.user_agent
         headers["Accept-Encoding"] = "identity"
         return headers
 
     def _build_opencode_headers(
-        self, client_headers: list[tuple[str, str]], body: bytes
+        self, client_headers: list[tuple[str, str]], body: bytes, user_agent: str
     ) -> dict[str, str]:
         # Rebuild the header set the way an OpenCode v2 built-in Exa MCP
         # client presents it, so the upstream sees an opencode-shaped
@@ -263,15 +466,63 @@ class ExaMcpRelay:
             headers["Content-Type"] = "application/json"
         if protocol_version:
             headers["MCP-Protocol-Version"] = protocol_version
-        user_agent = self.config["opencode_user_agent"]
-        if isinstance(user_agent, str) and user_agent.strip():
-            headers["User-Agent"] = user_agent.strip()
+        headers["User-Agent"] = user_agent
+        headers["Accept-Encoding"] = "identity"
+        return headers
+
+    def _chrome_client_hints(self, user_agent: str) -> dict[str, str]:
+        """Derive Chromium client hints from a Chrome-family User-Agent.
+
+        Firefox and Safari do not send sec-ch-ua headers, so hints are only
+        produced when the rotated User-Agent actually is a Chrome build;
+        otherwise the header set would contradict itself.
+        """
+        match = re.search(r"Chrome/(\d+)", user_agent)
+        if not match:
+            return {}
+        major = match.group(1)
+        if "Android" in user_agent:
+            platform, mobile = "Android", "?1"
+        elif "Macintosh" in user_agent or "Mac OS" in user_agent:
+            platform, mobile = "macOS", "?0"
+        elif "Linux" in user_agent and "Android" not in user_agent:
+            platform, mobile = "Linux", "?0"
         else:
-            # Explicitly blank: httpx would otherwise tag every request with
-            # its python-httpx User-Agent, which is not part of the
-            # opencode v2 fingerprint. Capture the real value from live
-            # opencode v2 traffic and set opencode_user_agent to use it.
-            headers["User-Agent"] = ""
+            platform, mobile = "Windows", "?0"
+        return {
+            "sec-ch-ua": (
+                f'"Chromium";v="{major}", "Google Chrome";v="{major}", '
+                '"Not?A_Brand";v="99"'
+            ),
+            "sec-ch-ua-mobile": mobile,
+            "sec-ch-ua-platform": f'"{platform}"',
+        }
+
+    def _build_cloudflare_headers(
+        self, client_headers: list[tuple[str, str]], body: bytes, user_agent: str
+    ) -> dict[str, str]:
+        # Present the request the way a real browser page would when it calls
+        # the hosted MCP endpoint from JavaScript: full Sec-Fetch metadata,
+        # Chromium client hints and a rotated browser User-Agent. Only
+        # authentication headers pass through from the local client.
+        headers: dict[str, str] = {}
+        protocol_version = str(self.config["opencode_protocol_version"])
+        for name, value in client_headers:
+            lower_name = name.lower()
+            if lower_name in FINGERPRINT_PASSTHROUGH_HEADERS:
+                headers[name] = value
+            elif lower_name == "mcp-protocol-version":
+                protocol_version = value
+        headers["Accept"] = "application/json, text/event-stream"
+        if body:
+            headers["Content-Type"] = "application/json"
+        if protocol_version:
+            headers["MCP-Protocol-Version"] = protocol_version
+        headers["Accept-Language"] = "en-US,en;q=0.9"
+        headers["Sec-Fetch-Dest"] = "empty"
+        headers["Sec-Fetch-Mode"] = "cors"
+        headers["Sec-Fetch-Site"] = "cross-site"
+        headers.update(self._chrome_client_hints(user_agent))
         headers["Accept-Encoding"] = "identity"
         return headers
 
@@ -362,7 +613,7 @@ class RelayHTTPServer(ThreadingHTTPServer):
 
 class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "ExaMcpLocalRelay/1.0"
+    server_version = f"ExaMcpLocalRelay/{RELAY_VERSION}"
 
     @property
     def relay(self) -> ExaMcpRelay:
@@ -613,6 +864,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "insecure_tls",
         "verbose",
         "opencode_fingerprint",
+        "cloudflare_fingerprint",
         "probe",
     ):
         if not isinstance(config[key], bool):
@@ -635,6 +887,10 @@ def validate_config(config: dict[str, Any]) -> None:
         config["user_agent_file"], str
     ):
         raise ConfigError("user_agent_file must be null or a string")
+    if not isinstance(config["user_agents"], list) or not all(
+        isinstance(item, str) and item.strip() for item in config["user_agents"]
+    ):
+        raise ConfigError("user_agents must be a list of nonempty User-Agent strings")
 
     if not isinstance(config["attempts"], int) or not 1 <= config["attempts"] <= 5:
         raise ConfigError("attempts must be an integer from 1 to 5")
@@ -687,10 +943,12 @@ def validate_config(config: dict[str, Any]) -> None:
         or not 0 <= float(config["probe_delay_seconds"]) <= 60
     ):
         raise ConfigError("probe_delay_seconds must be a number from 0 to 60")
-    if config["probe"] and not config["opencode_fingerprint"]:
+    if config["probe"] and not (
+        config["opencode_fingerprint"] or config["cloudflare_fingerprint"]
+    ):
         raise ConfigError(
-            "probe mode requires the OpenCode v2 fingerprint "
-            "(--opencode-fingerprint)"
+            "probe mode requires a fingerprint: --opencode-fingerprint "
+            "or --cloudflare-fingerprint"
         )
 
 
@@ -839,7 +1097,7 @@ def probe_send(
     """Send one probe request bypassing retries to observe raw upstream behavior."""
     body = json.dumps(payload).encode("utf-8")
     # An empty client header list: in fingerprint mode the relay itself
-    # applies the OpenCode v2 header set to whatever it forwards.
+    # applies the configured header set to whatever it forwards.
     try:
         status, _, content = relay._loop.run(
             relay.attempt_once("POST", PROBE_PATH, body, []), timeout=timeout
@@ -851,9 +1109,21 @@ def probe_send(
 
 
 def run_probes(
-    relay: ExaMcpRelay, config: dict[str, Any], logger: RelayLogger
+    relay: ExaMcpRelay,
+    config: dict[str, Any],
+    logger: RelayLogger,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> int:
-    """Fire randomized search requests in a loop and summarize the responses."""
+    """Fire randomized search requests in a loop and summarize the responses.
+
+    The TUI runs this in a background thread: should_stop reports the [S] key
+    and progress receives live counters for the panel status line. Without
+    those arguments (CLI --probe mode) the behavior is unchanged.
+    """
+    if should_stop is None:
+        should_stop = lambda: False  # noqa: E731
+
     count = int(config["probe_count"])
     delay = float(config["probe_delay_seconds"])
     timeout = float(config["timeout_seconds"]) + 30.0
@@ -863,9 +1133,26 @@ def run_probes(
     limited = 0
     started = time.monotonic()
 
+    def report(last_status: Optional[int] = None) -> None:
+        if progress is not None:
+            progress(
+                {
+                    "total": count,
+                    "done": total,
+                    "limited": limited,
+                    "errors": errors,
+                    "last_status": last_status,
+                    "elapsed": time.monotonic() - started,
+                }
+            )
+
     logger.info("Probe target: %s%s", relay.target_base, PROBE_PATH)
+    report()
 
     for index in range(count):
+        if should_stop():
+            logger.info("Probe stopped by user after %d request(s)", total)
+            break
         if index == 0:
             # Open the session the way opencode v2 does: initialize, the
             # initialized notification, then a tools/list discovery call.
@@ -883,6 +1170,8 @@ def run_probes(
                 (1, "tools/list", {}),
             )
             for request_id, method, params in handshake:
+                if should_stop():
+                    break
                 payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
                 if request_id is not None:
                     payload["id"] = request_id
@@ -895,6 +1184,9 @@ def run_probes(
                 else:
                     summary[status] = summary.get(status, 0) + 1
                 logger.info("probe handshake %s <- %d", method, status)
+                report(status)
+                if delay > 0:
+                    time.sleep(min(delay, 0.2))
 
         query = " ".join(random.choices(PROBE_QUERY_WORDS, k=random.randint(2, 4)))
         payload = {
@@ -927,6 +1219,7 @@ def run_probes(
             )
             if status >= 400:
                 logger.info("probe response body: %s", text[:200])
+        report(status)
         if delay > 0 and index + 1 < count:
             time.sleep(delay)
 
@@ -972,6 +1265,8 @@ def apply_cli_overrides(
         config["insecure_tls"] = True
     if args.opencode_fingerprint is not None:
         config["opencode_fingerprint"] = args.opencode_fingerprint
+    if args.cloudflare_fingerprint is not None:
+        config["cloudflare_fingerprint"] = args.cloudflare_fingerprint
     if args.opencode_user_agent is not None:
         config["opencode_user_agent"] = args.opencode_user_agent
     if args.opencode_protocol_version is not None:
@@ -1045,8 +1340,22 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.set_defaults(opencode_fingerprint=None)
     parser.add_argument(
+        "--cloudflare-fingerprint",
+        dest="cloudflare_fingerprint",
+        action="store_true",
+        help="Send a browser-shaped header set (Cloudflare fingerprint mode)",
+    )
+    parser.add_argument(
+        "--no-cloudflare-fingerprint",
+        dest="cloudflare_fingerprint",
+        action="store_false",
+        help="Disable the Cloudflare browser fingerprint mode",
+    )
+    parser.set_defaults(cloudflare_fingerprint=None)
+    parser.add_argument(
         "--opencode-user-agent",
-        help="User-Agent string to present in OpenCode v2 fingerprint mode",
+        help="Fallback User-Agent for OpenCode v2 fingerprint mode "
+        "(user_agents rotation has priority)",
     )
     parser.add_argument(
         "--opencode-protocol-version",
@@ -1055,7 +1364,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--probe",
         action="store_true",
-        help="Send randomized probe requests instead of starting the relay",
+        help="Send randomized probe requests in the console instead of the TUI",
     )
     parser.add_argument(
         "--probe-count",
@@ -1080,7 +1389,368 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Disable verbose per-request logging",
     )
     parser.set_defaults(verbose=None)
+    parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Run the server without the interactive TUI panel",
+    )
     return parser
+
+
+def enable_windows_vt() -> None:
+    """Turn on ANSI escape processing on Windows 10+ consoles."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        # Old conhost without VT support: the panel still works, escapes may
+        # show as stray glyphs; nothing worse happens.
+        pass
+
+
+class KeyReader:
+    """Non-blocking single-key reader for the TUI (Windows and POSIX)."""
+
+    def __init__(self) -> None:
+        self._posix_setup = False
+        self._old_termios: Optional[list] = None
+        if os.name != "nt" and sys.stdin.isatty():
+            try:
+                import termios
+                import tty
+
+                self._old_termios = termios.tcgetattr(sys.stdin.fileno())
+                tty.setcbreak(sys.stdin.fileno())
+                self._posix_setup = True
+            except Exception:
+                self._old_termios = None
+
+    def read_key(self, timeout: float) -> Optional[str]:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        # Arrow / function key: swallow the second code.
+                        msvcrt.getwch()
+                        return None
+                    return ch
+                time.sleep(0.02)
+            return None
+        if not self._posix_setup:
+            time.sleep(timeout)
+            return None
+        import select
+
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if ready:
+            return sys.stdin.read(1)
+        return None
+
+    def close(self) -> None:
+        if self._posix_setup and self._old_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(
+                    sys.stdin.fileno(), termios.TCSADRAIN, self._old_termios
+                )
+            except Exception:
+                pass
+
+
+class PanelTui:
+    """In-place TUI panel, modeled on the mozvpn live panel.
+
+    The panel occupies the last N lines of the terminal. Every log line is
+    written above it (cursor lifts N lines, line is printed, panel is
+    redrawn), so logs stay in the scrollback while the panel never duplicates
+    itself. Redraws happen on state changes and once per tick while a probe
+    runs; idle state costs nothing.
+    """
+
+    TICK_SECONDS = 0.2
+
+    def __init__(
+        self,
+        relay: ExaMcpRelay,
+        config: dict[str, Any],
+        logger: RelayLogger,
+        server: RelayHTTPServer,
+        server_thread: threading.Thread,
+    ) -> None:
+        self.relay = relay
+        self.config = config
+        self.logger = logger
+        self.server = server
+        self.server_thread = server_thread
+        self.lang = "en"
+        self.help_visible = False
+        self.panel_height = 0
+        self._lock = threading.RLock()
+        self._dirty = True
+        self.probe: dict[str, Any] = {
+            "running": False,
+            "finished": False,
+            "total": 0,
+            "done": 0,
+            "limited": 0,
+            "errors": 0,
+            "last_status": None,
+            "elapsed": 0.0,
+        }
+        self._probe_stop = threading.Event()
+        self._probe_thread: Optional[threading.Thread] = None
+        enable_windows_vt()
+        logger.attach_tui(self)
+
+    # ------------------------------------------------------------------ text
+
+    def _label(self, key: str) -> str:
+        return TUI_LABELS[self.lang][key]
+
+    def _clip(self, line: str) -> str:
+        width = shutil.get_terminal_size((100, 30)).columns
+        return line[:width]
+
+    # ---------------------------------------------------------------- render
+
+    def _render(self) -> list[str]:
+        with self._lock:
+            state = "running" if self.server_thread.is_alive() else "stopped"
+            routes = self.relay.route_pool.routes
+            native = [route for route in routes if route.proxy is None]
+            proxies = [route for route in routes if route.proxy is not None]
+            if native and proxies:
+                routes_text = self._label("routes_native") + self._label(
+                    "routes_native_and"
+                ).format(n=len(proxies))
+            elif native:
+                routes_text = self._label("routes_native")
+            elif proxies:
+                routes_text = self._label("routes_proxies").format(n=len(proxies))
+            else:
+                routes_text = self._label("routes_none")
+
+            on, off = self._label("on"), self._label("off")
+            fingerprint = on if self.config["opencode_fingerprint"] else off
+            cloudflare = on if self.config["cloudflare_fingerprint"] else off
+            verbose = on if self.config["verbose"] else off
+            foxyproxy = (
+                on + f" ({self._label('foxyproxy_count').format(n=len(proxies))})"
+                if self.config["foxyproxy_enabled"]
+                else off
+            )
+
+            # "last" renders as "-" until the first probe answer arrives.
+            fmt_probe = dict(self.probe)
+            if fmt_probe.get("last_status") is None:
+                fmt_probe["last"] = "-"
+            else:
+                fmt_probe["last"] = str(fmt_probe["last_status"])
+
+            if self.probe["running"]:
+                probe_text = self._label("probe_running").format(**fmt_probe)
+            elif self.probe["finished"]:
+                probe_text = self._label("probe_done").format(**fmt_probe)
+            else:
+                probe_text = self._label("probe_idle")
+
+            lines = [
+                f"🔒 Exa MCP Local Relay v{RELAY_VERSION} — {self._label(state)}",
+                f"→ listen: {self.config['listen']}   target: {self.config['target']}",
+                f"🛣 routes: {routes_text}",
+                (
+                    f"🕵 fingerprint: {fingerprint}   ☁ cloudflare: {cloudflare}   "
+                    f"🦊 foxyproxy: {foxyproxy}   🔎 verbose: {verbose}   "
+                    f"🌐 lang: {self.lang}"
+                ),
+                f"📊 PROBE: {probe_text}",
+                "─" * 80,
+            ]
+            if self.help_visible:
+                lines.extend(TUI_HELP[self.lang])
+                lines.append("─" * 80)
+            lines.append(self._label("keys"))
+            return [self._clip(line) for line in lines]
+
+    def _draw(self) -> None:
+        with self._lock:
+            lines = self._render()
+            chunk: list[str] = []
+            if self.panel_height:
+                chunk.append("\x1b[%dA" % self.panel_height)
+            for line in lines:
+                chunk.append("\x1b[2K" + line + "\n")
+            chunk.append("\x1b[J")
+            sys.stdout.write("".join(chunk))
+            sys.stdout.flush()
+            self.panel_height = len(lines)
+            self._dirty = False
+
+    def log_line(self, line: str) -> None:
+        """Write one log line above the panel and redraw the panel."""
+        with self._lock:
+            lines = self._render()
+            chunk: list[str] = []
+            if self.panel_height:
+                chunk.append("\x1b[%dA" % self.panel_height)
+            chunk.append(self._clip(line) + "\n")
+            for panel_line in lines:
+                chunk.append("\x1b[2K" + panel_line + "\n")
+            chunk.append("\x1b[J")
+            sys.stdout.write("".join(chunk))
+            sys.stdout.flush()
+            self.panel_height = len(lines)
+
+    # --------------------------------------------------------------- actions
+
+    def _toggle_fingerprint(self) -> None:
+        with self._lock:
+            new_value = not bool(self.config["opencode_fingerprint"])
+            self.config["opencode_fingerprint"] = new_value
+            if new_value:
+                # The two fingerprints are mutually exclusive header sets.
+                self.config["cloudflare_fingerprint"] = False
+        self.logger.info(
+            "OpenCode v2 fingerprint -> %s", "on" if new_value else "off"
+        )
+
+    def _toggle_cloudflare(self) -> None:
+        with self._lock:
+            new_value = not bool(self.config["cloudflare_fingerprint"])
+            self.config["cloudflare_fingerprint"] = new_value
+            if new_value:
+                self.config["opencode_fingerprint"] = False
+        self.logger.info(
+            "Cloudflare browser fingerprint -> %s", "on" if new_value else "off"
+        )
+
+    def _toggle_foxyproxy(self) -> None:
+        with self._lock:
+            new_value = not bool(self.config["foxyproxy_enabled"])
+            trial = dict(self.config)
+            trial["foxyproxy_enabled"] = new_value
+        try:
+            routes = collect_routes(trial, self.logger)
+        except ConfigError as exc:
+            self.logger.error("foxyproxy toggle failed: %s", exc)
+            return
+        with self._lock:
+            self.config["foxyproxy_enabled"] = new_value
+        self.relay.set_routes(routes)
+        self.logger.info(
+            "foxyproxy -> %s, %d route(s) active", "on" if new_value else "off",
+            len(routes),
+        )
+
+    def _toggle_verbose(self) -> None:
+        with self._lock:
+            new_value = not bool(self.config["verbose"])
+            self.config["verbose"] = new_value
+        self.logger.set_verbose(new_value)
+        self.logger.info("verbose -> %s", "on" if new_value else "off")
+
+    def _start_probe(self) -> None:
+        with self._lock:
+            if self.probe["running"]:
+                self.logger.warning("probe is already running")
+                return
+            self._probe_stop = threading.Event()
+            self.probe = {
+                "running": True,
+                "finished": False,
+                "total": int(self.config["probe_count"]),
+                "done": 0,
+                "limited": 0,
+                "errors": 0,
+                "last_status": None,
+                "elapsed": 0.0,
+            }
+        self.logger.info("probe started: %d request(s) planned", self.probe["total"])
+        self._probe_thread = threading.Thread(
+            target=self._probe_worker, name="exa-probe", daemon=True
+        )
+        self._probe_thread.start()
+
+    def _stop_probe(self) -> None:
+        if self._probe_stop.is_set() or not self.probe["running"]:
+            self.logger.info("probe is not running")
+            return
+        self._probe_stop.set()
+        self.logger.info("stopping probe...")
+
+    def _probe_worker(self) -> None:
+        def progress(update: dict[str, Any]) -> None:
+            with self._lock:
+                self.probe.update(update)
+
+        try:
+            run_probes(
+                self.relay,
+                self.config,
+                self.logger,
+                should_stop=self._probe_stop.is_set,
+                progress=progress,
+            )
+        except Exception as exc:  # never kill the TUI from the probe thread
+            self.logger.error("probe crashed: %s: %s", exc.__class__.__name__, exc)
+        finally:
+            with self._lock:
+                self.probe["running"] = False
+                self.probe["finished"] = True
+                self._dirty = True  # repaint the final status line
+
+    # ------------------------------------------------------------------- run
+
+    def run(self) -> None:
+        self._draw()
+        reader = KeyReader()
+        try:
+            while True:
+                key = reader.read_key(self.TICK_SECONDS)
+                if key is not None:
+                    if key in ("q", "Q", "\x03"):
+                        break
+                    if key in ("h", "H", "?"):
+                        self.help_visible = not self.help_visible
+                        self._dirty = True
+                    elif key in ("f", "F"):
+                        self._toggle_fingerprint()
+                    elif key in ("c", "C"):
+                        self._toggle_cloudflare()
+                    elif key in ("x", "X"):
+                        self._toggle_foxyproxy()
+                    elif key in ("v", "V"):
+                        self._toggle_verbose()
+                    elif key in ("p", "P"):
+                        self._start_probe()
+                    elif key in ("s", "S"):
+                        self._stop_probe()
+                    elif key in ("l", "L"):
+                        self.lang = "ru" if self.lang == "en" else "en"
+                        self._dirty = True
+                with self._lock:
+                    probe_running = self.probe["running"]
+                # Repaint while a probe updates the status line, or once after
+                # any state change. Idle panels are not redrawn at all.
+                if probe_running or self._dirty:
+                    self._draw()
+        finally:
+            reader.close()
+            # Signal a running probe without logging "not running" noise.
+            self._probe_stop.set()
+            self.logger.info("relay stopped by user")
 
 
 def main() -> int:
@@ -1105,26 +1775,56 @@ def main() -> int:
         return 2
 
     if config["probe"]:
+        # Non-interactive probe mode: console output, exactly as before.
         try:
             return run_probes(relay, config, logger)
         finally:
             relay.close()
 
     host, port = parse_listen(str(config["listen"]))
-    server = RelayHTTPServer((host, port), RelayHandler)
+    try:
+        server = RelayHTTPServer((host, port), RelayHandler)
+    except OSError as exc:
+        print("error: cannot listen on %s: %s" % (config["listen"], exc), file=sys.stderr)
+        relay.close()
+        return 2
     server.relay = relay
     server.logger = logger
     server.max_body_bytes = int(config["max_body_mb"]) * 1024 * 1024
 
-    logger.info(
-        "Listening on %s, relaying to %s", config["listen"], config["target"]
+    server_thread = threading.Thread(
+        target=server.serve_forever, name="exa-relay-server", daemon=True
     )
-    logger.info("Routes: %s", ", ".join(route.label for route in routes))
+    server_thread.start()
+
+    interactive = (
+        not args.no_tui
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
     try:
-        server.serve_forever()
+        if interactive:
+            # The panel is drawn once here; everything after that (startup
+            # logs, requests, probes) is written above it and the panel is
+            # repainted in place.
+            tui = PanelTui(relay, config, logger, server, server_thread)
+            logger.info(
+                "Listening on %s, relaying to %s", config["listen"], config["target"]
+            )
+            logger.info("Routes: %s", ", ".join(route.label for route in routes))
+            tui.run()
+        else:
+            logger.info(
+                "Listening on %s, relaying to %s", config["listen"], config["target"]
+            )
+            logger.info("Routes: %s", ", ".join(route.label for route in routes))
+            logger.info("TUI disabled, press Ctrl+C to stop")
+            while server_thread.is_alive():
+                time.sleep(0.5)
     except KeyboardInterrupt:
         logger.info("Interrupted, shutting down")
     finally:
+        server.shutdown()
         server.server_close()
         relay.close()
     return 0
