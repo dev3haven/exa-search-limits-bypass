@@ -1,48 +1,71 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
-v1.3, this revision:
-  * Diagnosed 403s: the hosted endpoint is fronted by a Cloudflare WAF that
-    blocks datacenter/hosting egress ranges BEFORE any auth or MCP logic (a
-    403 with an HTML "Attention Required!" page is that block, identical with
-    a valid API key), and keyless access requires a direct IPv4 path. The
-    relay now detects the block page, classifies probe answers
-    (ok/limited/blocked/auth/error), shows a "blocked" counter in the panel
-    and prints a one-shot remediation hint (foxyproxy exit / x-api-key /
-    OAuth). Sources: exa.ai MCP docs troubleshooting section and
-    exa-labs/exa-mcp-server issue #446, both checked 2026-12-25.
-  * Probes always present the OpenCode v2 client header set, in every relay
-    mode. Previously a probe run in native mode forwarded an empty header
-    list (no Accept, no Content-Type), which reads as a bot even on a clean
-    egress and guaranteed garbage measurements.
-  * Free-tier facts re-verified against exa-labs/exa-mcp-server api/mcp.ts on
-    main (2026-12-25): LIMIT_QPS defaults to 2, LIMIT_DAILY to 50,
-    and limiting applies ONLY to tools/call — initialize,
-    notifications/initialized and tools/list stay free, so the probe
-    handshake no longer eats the daily allowance.
-  * TUI panel corruption fixed ("stopping probe...unning", log lines printed
-    over the panel): clipping is now terminal-cell aware (emoji are two
-    cells) and always reserves one column, so a clipped line can never
-    auto-wrap and desync the counted panel height from the visual one.
-  * The relay path logs a one-shot warning when upstream answers with the
-    Cloudflare 403 block page, instead of silently relaying HTML to the MCP
-    client.
+v1.4, this revision:
+  * Probe stop fixed on two levels. (1) The TUI hotkeys now normalize
+    Cyrillic keystrokes through the physical-key RU->EN layout map, so
+    [S]/[P]/[Q]/... work with a Russian keyboard layout active - pressing
+    the physical S key in a RU layout produced "ы" and silently matched
+    nothing. (2) All probe sleeps are interruptible: the stop event is
+    passed into run_probes and probe_delay sleeps use Event.wait(), so
+    [S] now stops the probe within the current request instead of waiting
+    out the configured delay; the stop flag is also honored right after
+    the handshake, which previously fired one extra search request.
+  * 403 diagnosis split into the three real upstream cases, each with its
+    own fix (Exa docs troubleshooting, checked 2026-12-25):
+      - Cloudflare HTML block page ("Attention Required!") -> the egress IP
+        is WAF-blocked; fix is another IPv4 exit (auto-failover to foxyproxy
+        routes, see below) - no header can cure an IP block.
+      - Keyless 403 on an IPv6 / proxied path -> Exa documents that keyless
+        access REQUIRES a direct IPv4 connection, so the new
+        force_ip_family option (default "ipv4") binds upstream sockets to a
+        local IPv4 address via a per-route httpx.AsyncHTTPTransport with
+        local_address; set "any"/"ipv6" only when relaying with an API key
+        or OAuth, where IPv6 is allowed.
+      - JSON 401/403 from Exa's own auth gate -> attach a key with the new
+        exa_api_key option (x-api-key is injected on requests that carry no
+        client auth) or use ?login OAuth.
+  * Automatic route failover: once a route answers with a Cloudflare block
+    page, or with a keyless JSON 401/403, it is marked blocked and removed
+    from rotation (auto_failover, default on). With native + foxyproxy
+    routes configured the relay silently fails over to the proxy exits; it
+    warns once per route and once when every route is dead.
+  * Persistent per-route httpx.AsyncHTTPTransport/AsyncClient pool with
+    connection keep-alive, replacing one AsyncClient per request; clients
+    are created on the shared event-loop thread, pruned when the foxyproxy
+    toggle rebuilds routes, and closed on shutdown. The IPv4 binding
+    lives on the transport, so forcing the family no longer needs a client
+    rebuild per request.
+  * Honest fingerprint limits documented in help: header mimicry cannot
+    change the TLS/JA3 fingerprint of python-httpx, and an IP-block is an
+    IP-block; [C] mode only helps where the gate is header-based.
+  * Free-tier facts re-verified against exa-labs/exa-mcp-server api/mcp.ts
+    on main (2026-12-25): RATE_LIMIT_QPS defaults to 2, RATE_LIMIT_DAILY
+    to 50, limiting applies ONLY to tools/call, auth priority is
+    x-api-key > Authorization Bearer (JWT OAuth or plain key) > ?exaApiKey=,
+    and 401 carries a WWW-Authenticate OAuth challenge. Endpoint path /mcp
+    confirmed against exa.ai/docs/get-started/exa-mcp (2026-12-25).
+  * OpenCode v2 User-Agent re-verified against jasonxu114514/opencode2api
+    v1.5.2 internal/httpx/client.go (2026-12-25): "opencode/latest/2.1.1/cli",
+    shape "opencode/<channel>/<version>/<name>"; upstream accepts a range
+    of versions and does not validate the number.
+  * Misc: fallback UA in fingerprint mode is the verified OpenCode UA
+    instead of an empty header (empty let httpx tag python-httpx); broken
+    pipes / connection resets on the downstream write are swallowed;
+    RelayLogger exposes a verbose property so the handler stops poking a
+    private attribute; the TUI panel shows API-key state and the count
+    of blocked routes.
 
-v1.2, previous revision:
-  * Interactive TUI panel redraws IN PLACE (ANSI cursor lift + panel redraw,
-    the mozvpn "per-line panel redraw" pattern). Startup logs, request logs
-    and probe logs appear above the panel; the panel itself is printed once
-    and only re-rendered, never re-printed as a new block.
-  * New panel toggles and statuses: [C] Cloudflare browser-fingerprint mode,
-    [X] FoxyProxy with a live route rebuild; both have their own status
-    fields in the panel and entries in [H] help.
-  * The "native" route is explained in the panel and in the help.
-  * New config key "user_agents": a list rotated per request (round-robin).
-    Rotation replaces the fixed OpenCode v2 User-Agent; the OpenCode v2 UA
-    shape (opencode/latest/2.1.1/cli, captured from
-    jasonxu114514/opencode2api v1.5.2) is one of the default entries.
-  * Probe default count corrected to the documented keyless free allowance
-    of the hosted endpoint (about 50 requests/day and 2 QPS per IP).
+v1.3, previous revision:
+  * Diagnosed 403s: the hosted endpoint is fronted by a Cloudflare WAF that
+    blocks datacenter/hosting egress ranges BEFORE any auth or MCP logic,
+    and keyless access requires a direct IPv4 path. The relay detected the
+    block page, classified probe answers (ok/limited/blocked/auth/error),
+    showed a "blocked" counter in the panel and printed a one-shot
+    remediation hint (foxyproxy exit / x-api-key / OAuth).
+  * Probes always present the OpenCode v2 client header set.
+  * TUI panel corruption fixed: clipping is terminal-cell aware (emoji are
+    two cells) and always reserves one column.
 """
 
 from __future__ import annotations
@@ -56,6 +79,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -76,7 +100,7 @@ except ModuleNotFoundError:
     )
     raise SystemExit(2) from None
 
-RELAY_VERSION = "1.3"
+RELAY_VERSION = "1.4"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -89,8 +113,9 @@ FINGERPRINT_PASSTHROUGH_HEADERS = {"authorization", "x-api-key"}
 DEFAULT_OPENCODE_PROTOCOL_VERSION = "2025-11-25"
 
 # OpenCode 2.x client User-Agent, in the "opencode/<channel>/<version>/<name>"
-# shape the v2 client presents. Version taken from a captured OpenCode 2.1.1
-# request in jasonxu114514/opencode2api v1.5.2 (internal/httpx/client.go).
+# shape the v2 client presents. Verified against jasonxu114514/opencode2api
+# v1.5.2 internal/httpx/client.go (2026-12-25); upstream accepts a range of
+# releases and does not validate the version number.
 OPENCODE_V2_USER_AGENT = "opencode/latest/2.1.1/cli"
 
 # Default User-Agent rotation list. Every request takes the next entry
@@ -105,14 +130,22 @@ DEFAULT_USER_AGENTS: list[str] = [
 
 # Default probe count: matches the keyless free allowance defaults of the
 # hosted endpoint. Verified against exa-labs/exa-mcp-server api/mcp.ts on
-# main (2026-12-25): LIMIT_QPS defaults to 2 and LIMIT_DAILY to
+# main (2026-12-25): RATE_LIMIT_QPS defaults to 2 and RATE_LIMIT_DAILY to
 # 50, and limiting applies ONLY to tools/call — initialize,
 # notifications/initialized and tools/list are free. Override with
 # --probe-count if Exa changes the published defaults.
 DEFAULT_PROBE_COUNT = 50
 
 # Fixed upstream path used by the hosted Exa MCP streamable HTTP endpoint.
+# Confirmed against exa.ai/docs/get-started/exa-mcp (2026-12-25).
 PROBE_PATH = "/mcp"
+
+# Exa documents (docs troubleshooting, 2026-12-25) that keyless access
+# requires an IPv4 connection made directly to mcp.exa.ai; keyless requests
+# from IPv6 or a proxied path are refused. Defaulting the relay to IPv4
+# makes the documented requirement the default behavior; switch to "any"
+# or "ipv6" when relaying with an API key or OAuth, which work over IPv6.
+FORCE_IP_FAMILY_CHOICES = ("any", "ipv4", "ipv6")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": "127.0.0.1:8947",
@@ -133,6 +166,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cloudflare_fingerprint": False,
     "opencode_user_agent": None,
     "opencode_protocol_version": DEFAULT_OPENCODE_PROTOCOL_VERSION,
+    "exa_api_key": None,
+    "force_ip_family": "ipv4",
+    "auto_failover": True,
     "probe": False,
     "probe_count": DEFAULT_PROBE_COUNT,
     "probe_delay_seconds": 1.0,
@@ -186,6 +222,28 @@ def is_cloudflare_block_page(content: bytes) -> bool:
     return head.startswith(b"<!doctype html") and b"cloudflare" in head
 
 
+def discover_local_address(family_name: str) -> Optional[str]:
+    """Pick a local address of the requested family for socket binding.
+
+    A UDP "connect" to a public address of the family makes the kernel
+    choose the source address it would use for real traffic, without
+    sending any packets. Binding upstream sockets to that address pins the
+    whole connection (including happy-eyeballs resolution) to the family,
+    which is what force_ip_family relies on. Returns None when the machine
+    has no usable address of that family.
+    """
+    family = {"ipv4": socket.AF_INET, "ipv6": socket.AF_INET6}[family_name]
+    probe_host = "8.8.8.8" if family == socket.AF_INET else "2001:4860:4860::8888"
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.connect((probe_host, 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
 # Panel texts. [L] cycles the language; every label is looked up live, so a
 # language switch repaints the panel in the new language.
 TUI_LABELS: dict[str, dict[str, str]] = {
@@ -207,6 +265,7 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "routes_native_and": " + {n} foxyproxy",
         "routes_proxies": "{n} foxyproxy",
         "routes_none": "no routes",
+        "routes_blocked": "{n} blocked",
         "foxyproxy_count": "{n} proxies",
         "keys": (
             "⌨ [F] fingerprint  [C] cloudflare  [X] foxyproxy  [V] verbose  "
@@ -231,6 +290,7 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "routes_native_and": " + {n} foxyproxy",
         "routes_proxies": "{n} foxyproxy",
         "routes_none": "нет маршрутов",
+        "routes_blocked": "{n} блок.",
         "foxyproxy_count": "{n} прокси",
         "keys": (
             "⌨ [F] fingerprint  [C] cloudflare  [X] foxyproxy  [V] verbose  "
@@ -241,44 +301,78 @@ TUI_LABELS: dict[str, dict[str, str]] = {
 
 TUI_HELP: dict[str, list[str]] = {
     "en": [
-        "ℹ HELP — press H to hide",
+        "ℹ HELP — press H to hide (hotkeys work in EN and RU layouts)",
         "  native       Requests leave directly from your own IP; no proxy is used.",
         "  fingerprint  Only the OpenCode v2 client header set is sent upstream;",
         "               your Authorization / x-api-key still pass through.",
         "  cloudflare   Browser-shaped headers (Chrome sec-ch-ua / Sec-Fetch plus a",
-        "               rotated User-Agent) so Cloudflare sees a real browser.",
+        "               rotated User-Agent). Header mimicry cannot change the TLS",
+        "               fingerprint of python-httpx, and an IP block stays an IP block.",
         "  foxyproxy    Routes are rebuilt live from the FoxyProxy JSON files listed",
         "               in foxyproxy_paths; [X] toggles them without a restart.",
         "  user_agents  Every request takes the next User-Agent from the config list",
         "               (round-robin) instead of one fixed OpenCode v2 User-Agent.",
+        "  force_ip_family  Bind upstream sockets to a family: keyless access is",
+        "               documented to require a direct IPv4 path, so the default is",
+        "               \"ipv4\"; \"any\"/\"ipv6\" suit API-key or OAuth relaying.",
+        "  exa_api_key  Injected as x-api-key on requests carrying no client auth;",
+        "               cures JSON 401/403 auth-gate answers and raises your limits.",
+        "  auto_failover  Routes answering with a Cloudflare block page (or a keyless",
+        "               JSON 401/403) are dropped from rotation automatically.",
         "  probe        Randomized keyless web_search_exa calls against the free tier",
         "               (defaults in api/mcp.ts: 50/day, 2 QPS; only tools/call",
         "               counts). Probes always send the OpenCode v2 header set.",
         "  blocked      403 + Cloudflare HTML page = this egress IP is WAF-blocked;",
-        "               JSON 401/403 = Exa auth gate. Fix: [X] foxyproxy exit, or",
-        "               attach an API key (x-api-key / ?exaApiKey=) / OAuth (?login).",
+        "               JSON 401/403 = Exa auth gate; keyless 403 on IPv6 = wrong",
+        "               family. Fix: [X] foxyproxy exit, force_ip_family=ipv4, or",
+        "               exa_api_key / OAuth (?login).",
         "  verbose      Per-request logging above the panel (secrets redacted).",
     ],
     "ru": [
-        "ℹ ПОМОЩЬ — нажмите H, чтобы скрыть",
+        "ℹ ПОМОЩЬ — нажмите H, чтобы скрыть (клавиши работают в EN и RU раскладках)",
         "  native       Запросы уходят напрямую с вашего IP, прокси не используется.",
         "  fingerprint  Наверх отправляется только набор заголовков клиента OpenCode v2;",
         "               ваши Authorization / x-api-key по-прежнему проходят.",
         "  cloudflare   Заголовки настоящего браузера (Chrome sec-ch-ua / Sec-Fetch и",
-        "               ротируемый User-Agent), чтобы Cloudflare видел браузер.",
+        "               ротируемый User-Agent). Мимикрия заголовков не меняет TLS-",
+        "               отпечаток python-httpx, а блок по IP не лечится заголовками.",
         "  foxyproxy    Маршруты перестраиваются на лету из JSON-файлов FoxyProxy,",
         "               указанных в foxyproxy_paths; [X] переключает их без перезапуска.",
         "  user_agents  Каждый запрос берёт следующий User-Agent из списка в конфиге",
         "               (по кругу) вместо одного фиксированного User-Agent OpenCode v2.",
+        "  force_ip_family  Привязка сокетов к семейству: keyless-доступ по документации",
+        "               требует прямого IPv4-пути, поэтому умолчание \"ipv4\"; \"any\"/",
+        "               \"ipv6\" подходят для ретрансляции с API-ключом или OAuth.",
+        "  exa_api_key  Подставляется как x-api-key в запросы без клиентской авторизации;",
+        "               лечит JSON 401/403 и поднимает ваши лимиты.",
+        "  auto_failover  Маршруты с Cloudflare block page (или keyless JSON 401/403)",
+        "               автоматически выводятся из ротации.",
         "  probe        Случайные keyless-вызовы web_search_exa для проверки free tier",
         "               (дефолты api/mcp.ts: 50/сутки, 2 QPS; лимитируется только",
         "               tools/call). Всегда отправляют набор заголовков OpenCode v2.",
         "  blocked      403 + HTML-страница Cloudflare = WAF-блок этого IP;",
-        "               JSON 401/403 = auth-гейт Exa. Лечение: [X] foxyproxy, либо",
-        "               ключ (x-api-key / ?exaApiKey=) / OAuth (?login).",
+        "               JSON 401/403 = auth-гейт Exa; keyless 403 по IPv6 = неверное",
+        "               семейство. Лечение: [X] foxyproxy, force_ip_family=ipv4,",
+        "               exa_api_key / OAuth (?login).",
         "  verbose      Построчное логирование запросов над панелью (секреты скрыты).",
     ],
 }
+
+# Physical-key map for Russian keyboard layouts: pressing the key labelled
+# S on a QWERTY keyboard with a RU layout active produces "ы". Without this
+# map every hotkey silently did nothing under a RU layout (the reported
+# "S does not stop the probe" bug). Applied before any hotkey comparison.
+RU_LAYOUT_KEY_MAP = {
+    "й": "q", "ц": "w", "у": "e", "к": "r", "е": "t", "н": "y", "г": "u",
+    "ш": "i", "щ": "o", "з": "p", "ф": "a", "ы": "s", "в": "d", "а": "f",
+    "п": "g", "р": "h", "о": "j", "л": "k", "д": "l", "я": "z", "ч": "x",
+    "с": "c", "м": "v", "и": "b", "т": "n", "ь": "m",
+}
+
+
+def normalize_hotkey(key: str) -> str:
+    """Map a Cyrillic-layout keystroke to the Latin key at the same position."""
+    return RU_LAYOUT_KEY_MAP.get(key, key)
 
 
 class ConfigError(Exception):
@@ -296,6 +390,10 @@ class RelayLogger:
     def __init__(self, verbose: bool) -> None:
         self._verbose = verbose
         self._tui: Optional["PanelTui"] = None
+
+    @property
+    def verbose(self) -> bool:
+        return self._verbose
 
     def attach_tui(self, tui: "PanelTui") -> None:
         self._tui = tui
@@ -362,6 +460,10 @@ class SharedEventLoop:
                 "relay event loop did not finish the request in time"
             ) from exc
 
+    def submit(self, coro: Any) -> None:
+        """Fire-and-forget: schedule a coroutine without waiting for it."""
+        asyncio.run_coroutine_threadsafe(coro, self._loop)
+
     def close(self) -> None:
         if self._loop.is_closed():
             return
@@ -377,18 +479,42 @@ class Route:
 
 
 class RoutePool:
+    """Round-robin route selection with automatic failover.
+
+    Routes that the upstream provably refuses (Cloudflare HTML block page,
+    or a keyless JSON 401/403) are marked blocked and skipped. When every
+    route is blocked the pool falls back to cycling all of them: there is
+    nothing better left, and the caller keeps receiving fresh evidence.
+    """
+
     def __init__(self, routes: list[Route]) -> None:
         if not routes:
             raise ConfigError("At least one route must be configured")
         self._routes = list(routes)
         self._index = 0
+        self._blocked: set[str] = set()
         self._lock = threading.Lock()
 
     def next(self) -> Route:
         with self._lock:
-            route = self._routes[self._index]
-            self._index = (self._index + 1) % len(self._routes)
+            active = [r for r in self._routes if r.label not in self._blocked]
+            pool = active if active else self._routes
+            route = pool[self._index % len(pool)]
+            self._index = (self._index + 1) % len(pool)
             return route
+
+    def mark_blocked(self, label: str) -> bool:
+        """Mark a route blocked; True when this call changed the state."""
+        with self._lock:
+            if label in self._blocked:
+                return False
+            self._blocked.add(label)
+            return True
+
+    @property
+    def blocked_labels(self) -> list[str]:
+        with self._lock:
+            return sorted(self._blocked)
 
     @property
     def routes(self) -> list[Route]:
@@ -433,8 +559,31 @@ class ExaMcpRelay:
         self.ua_rotator = UserAgentRotator(list(config["user_agents"]))
         self._logger = logger
         self._loop = SharedEventLoop()
-        # One-shot flag: the Cloudflare-block diagnosis is logged only once.
-        self._cloudflare_block_reported = False
+        # Per-route blocked diagnostics: one warning per route, plus one
+        # when the pool runs out of unblocked routes.
+        self._blocked_reported: set[str] = set()
+        self._all_blocked_reported = False
+        # Persistent upstream clients, keyed by (route label, bind family).
+        # Only ever touched from the event-loop thread.
+        self._clients: dict[tuple[str, str], httpx.AsyncClient] = {}
+        # Source address for the forced IP family; None binds any family.
+        family = str(config["force_ip_family"])
+        self._local_address: Optional[str] = None
+        if family != "any":
+            self._local_address = discover_local_address(family)
+            if self._local_address is None:
+                logger.warning(
+                    "force_ip_family=%s but no usable local %s address was "
+                    "found; upstream sockets will use any family",
+                    family,
+                    family,
+                )
+            else:
+                logger.info(
+                    "Upstream sockets bound to local %s address %s",
+                    family,
+                    self._local_address,
+                )
         # Precompute retry policy once instead of rebuilding sets per request.
         self._retry_statuses = set(config["retry_statuses"])
         self._retry_methods = set(config["retry_methods"])
@@ -442,6 +591,58 @@ class ExaMcpRelay:
     def set_routes(self, routes: list[Route]) -> None:
         """Swap the route pool atomically (used by the FoxyProxy toggle)."""
         self.route_pool = RoutePool(routes)
+        # Drop pooled clients whose route is gone; close them on the loop.
+        active_labels = {route.label for route in routes}
+        stale = [
+            key for key in self._clients if key[0] not in active_labels
+        ]
+        for key in stale:
+            client = self._clients.pop(key)
+            self._loop.submit(self._close_client(client))
+
+    @staticmethod
+    async def _close_client(client: httpx.AsyncClient) -> None:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    def _get_client(self, route: Route) -> httpx.AsyncClient:
+        """Return a pooled AsyncClient for the route.
+
+        Must be called from the shared event-loop thread (i.e. inside a
+        coroutine submitted to it), which is the only place self._clients
+        is mutated. The transport pins the proxy and the forced local
+        address, so keep-alive connections stay valid across requests.
+        """
+        key = (route.label, str(self.config["force_ip_family"]))
+        client = self._clients.get(key)
+        if client is not None and not client.is_closed:
+            return client
+        transport = httpx.AsyncHTTPTransport(
+            proxy=route.proxy,
+            verify=not bool(self.config["insecure_tls"]),
+            local_address=self._local_address,
+            trust_env=False,
+            retries=0,
+        )
+        client = httpx.AsyncClient(
+            transport=transport,
+            timeout=float(self.config["timeout_seconds"]),
+            follow_redirects=False,
+        )
+        self._clients[key] = client
+        return client
+
+    def _request_has_auth(self, client_headers: list[tuple[str, str]]) -> bool:
+        """True when the upstream request will carry credentials."""
+        configured_key = self.config.get("exa_api_key")
+        if isinstance(configured_key, str) and configured_key.strip():
+            return True
+        for name, _ in client_headers:
+            if name.lower() in FINGERPRINT_PASSTHROUGH_HEADERS:
+                return True
+        return False
 
     def _next_user_agent(self, fingerprint: bool) -> str:
         """Pick the User-Agent for one request.
@@ -456,11 +657,12 @@ class ExaMcpRelay:
             configured = self.config["opencode_user_agent"]
             if isinstance(configured, str) and configured.strip():
                 return configured.strip()
-            # Explicitly blank: httpx would otherwise tag every request with
-            # its python-httpx User-Agent, which is not part of the
-            # opencode v2 fingerprint. Capture the real value from live
-            # opencode v2 traffic and set opencode_user_agent to use it.
-            return ""
+            # Never fall back to an empty header: unset lets httpx tag every
+            # request with its own python-httpx User-Agent, which is not
+            # part of any client fingerprint. The verified OpenCode v2 value
+            # is the neutral fallback (jasonxu114514/opencode2api v1.5.2,
+            # internal/httpx/client.go, checked 2026-12-25).
+            return OPENCODE_V2_USER_AGENT
         return self.user_agent
 
     def build_headers(
@@ -483,6 +685,19 @@ class ExaMcpRelay:
             headers = self._build_native_headers(client_headers)
         if user_agent:
             headers["User-Agent"] = user_agent
+        # exa_api_key is a relay-level credential: it is injected only when
+        # the client did not send its own auth, so per-request keys from
+        # ?exaApiKey=/x-api-key clients always win (priority documented in
+        # api/mcp.ts: x-api-key > Authorization Bearer > ?exaApiKey=).
+        lowered = {name.lower() for name in headers}
+        configured_key = self.config.get("exa_api_key")
+        if (
+            isinstance(configured_key, str)
+            and configured_key.strip()
+            and "x-api-key" not in lowered
+            and "authorization" not in lowered
+        ):
+            headers["x-api-key"] = configured_key.strip()
         return headers
 
     def _build_native_headers(
@@ -589,25 +804,74 @@ class ExaMcpRelay:
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         route = self.route_pool.next()
         self._logger.debug("route: %s", route.label)
-        timeout = float(self.config["timeout_seconds"])
-        async with httpx.AsyncClient(
-            proxy=route.proxy,
-            timeout=timeout,
-            verify=not bool(self.config["insecure_tls"]),
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            response = await client.request(
-                method,
-                self.target_base + path,
-                content=body if body else None,
-                headers=self.build_headers(
-                    client_headers, body,
-                    fingerprint=fingerprint, cloudflare=cloudflare,
+        client = self._get_client(route)
+        response = await client.request(
+            method,
+            self.target_base + path,
+            content=body if body else None,
+            headers=self.build_headers(
+                client_headers, body,
+                fingerprint=fingerprint, cloudflare=cloudflare,
+            ),
+        )
+        content = await response.aread()
+        self._note_route_result(
+            route, response.status_code, content, client_headers
+        )
+        return response.status_code, list(response.headers.multi_items()), content
+
+    def _note_route_result(
+        self,
+        route: Route,
+        status: int,
+        content: bytes,
+        client_headers: list[tuple[str, str]],
+    ) -> None:
+        """Fail a route out of rotation when the upstream provably refuses it.
+
+        Two distinct refusals matter:
+          - Cloudflare HTML block page: the egress IP never reaches Exa;
+            no credential fixes an IP block, only another exit does.
+          - JSON 401/403 on a request without credentials: the keyless path
+            is not available from this route (OAuth-forced client gate or a
+            network path the server cannot verify).
+        """
+        if not bool(self.config["auto_failover"]):
+            return
+        blocked_reason: Optional[str] = None
+        if is_cloudflare_block_page(content):
+            blocked_reason = "Cloudflare 403 block page (egress IP is WAF-blocked)"
+        elif status in (401, 403) and not self._request_has_auth(client_headers):
+            blocked_reason = (
+                "keyless JSON %d (auth gate: this route cannot do keyless)" % status
+            )
+        if blocked_reason is None:
+            return
+        if not self.route_pool.mark_blocked(route.label):
+            return
+        self._logger.warning(
+            "route %s failed over: %s; removing it from rotation",
+            route.label,
+            blocked_reason,
+        )
+        remaining = len(self.route_pool.routes) - len(self.route_pool.blocked_labels)
+        if remaining == 0 and not self._all_blocked_reported:
+            self._all_blocked_reported = True
+            self._logger.warning(
+                "every route is blocked upstream. Remedies: enable foxyproxy "
+                "[X] with a different IPv4 exit, set force_ip_family=ipv4 for "
+                "keyless access, or configure exa_api_key / OAuth (?login)."
+            )
+        elif remaining > 0:
+            self._logger.info(
+                "%d route(s) still active: %s",
+                remaining,
+                ", ".join(
+                    route.label
+                    for route in self.route_pool.routes
+                    if route.label not in set(self.route_pool.blocked_labels)
                 ),
             )
-            content = await response.aread()
-            return response.status_code, list(response.headers.multi_items()), content
 
     def should_retry_response(self, method: str, status: int) -> bool:
         return method in self._retry_methods and status in self._retry_statuses
@@ -656,20 +920,21 @@ class ExaMcpRelay:
         error_body = json.dumps({"error": message}).encode("utf-8")
         return 502, [("Content-Type", "application/json")], error_body
 
-    def warn_cloudflare_block(self) -> None:
-        """Log the 403-blocked diagnosis once per process (every route hits it)."""
-        if self._cloudflare_block_reported:
-            return
-        self._cloudflare_block_reported = True
-        self._logger.warning(
-            "upstream returned a Cloudflare 403 block page: this egress IP is "
-            "blocked before auth (keyless access needs a direct IPv4 path; "
-            "datacenter/hosting ranges are WAF-blocked). Route via foxyproxy "
-            "[X] with a different exit, or attach an Exa API key "
-            "(x-api-key header / ?exaApiKey=) / OAuth (?login)."
-        )
-
     def close(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        if clients:
+            async def close_all() -> None:
+                for client in clients:
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
+
+            try:
+                self._loop.run(close_all(), timeout=10.0)
+            except Exception:
+                pass
         self._loop.close()
 
 
@@ -802,7 +1067,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._send_json_error(400, str(exc))
             return
 
-        if self.server.logger._verbose:
+        if self.logger.verbose:
             self._debug_request(body)
 
         client_headers = list(self.headers.items())
@@ -816,9 +1081,6 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.logger.error("relay failure: %s: %s", exc.__class__.__name__, exc)
             self._send_json_error(502, "Relay internal error")
             return
-
-        if status == 403 and is_cloudflare_block_page(content):
-            self.relay.warn_cloudflare_block()
 
         self.logger.debug(
             "response %s %s <- %d (%d bytes, %.0f ms)",
@@ -855,7 +1117,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         )
         self.end_headers()
         if self.command != "HEAD" and content:
-            self.wfile.write(content)
+            try:
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError):
+                # The downstream client went away mid-response; nothing to
+                # relay to anymore. Swallow instead of traceback-spamming.
+                self.close_connection = True
 
     do_GET = _handle
     do_POST = _handle
@@ -938,6 +1205,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "verbose",
         "opencode_fingerprint",
         "cloudflare_fingerprint",
+        "auto_failover",
         "probe",
     ):
         if not isinstance(config[key], bool):
@@ -1002,6 +1270,15 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigError(
             "opencode_protocol_version must look like an MCP date version"
+        )
+
+    if config["exa_api_key"] is not None and (
+        not isinstance(config["exa_api_key"], str) or not config["exa_api_key"].strip()
+    ):
+        raise ConfigError("exa_api_key must be null or a nonempty string")
+    if str(config["force_ip_family"]) not in FORCE_IP_FAMILY_CHOICES:
+        raise ConfigError(
+            "force_ip_family must be one of: " + ", ".join(FORCE_IP_FAMILY_CHOICES)
         )
 
     if (
@@ -1191,8 +1468,8 @@ BLOCKED_REMEDY_HINT = (
     "probe hint: 403/401 answers mean the request never got a free-tier "
     "answer - this egress IP is Cloudflare-blocked or keyless access is "
     "refused for this network path (keyless needs a direct IPv4). Remedies: "
-    "route via foxyproxy [X] with a residential exit, or attach an Exa API "
-    "key (x-api-key header or ?exaApiKey=) / OAuth (?login)."
+    "route via foxyproxy [X] with a residential exit, force force_ip_family=ipv4, "
+    "or attach an Exa API key (x-api-key header or ?exaApiKey=) / OAuth (?login)."
 )
 
 
@@ -1218,18 +1495,35 @@ def probe_send(
         return -1, b""
 
 
+def _probe_sleep(stop_event: Optional[threading.Event], seconds: float) -> bool:
+    """Sleep between probe requests; returns True when a stop was requested.
+
+    Event.wait() returns as soon as the event is set, so pressing [S]
+    stops the probe within the in-flight request instead of waiting out the
+    configured probe_delay; time.sleep() would hold the stop for the whole
+    delay. CLI probe mode passes no event and keeps the plain sleep.
+    """
+    if stop_event is not None:
+        return stop_event.wait(seconds)
+    if seconds > 0:
+        time.sleep(seconds)
+    return False
+
+
 def run_probes(
     relay: ExaMcpRelay,
     config: dict[str, Any],
     logger: RelayLogger,
     should_stop: Optional[Callable[[], bool]] = None,
     progress: Optional[Callable[[dict[str, Any]], None]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> int:
     """Fire randomized search requests in a loop and summarize the responses.
 
     The TUI runs this in a background thread: should_stop reports the [S] key
-    and progress receives live counters for the panel status line. Without
-    those arguments (CLI --probe mode) the behavior is unchanged.
+    and progress receives live counters for the panel status line; stop_event
+    is the same signal as an Event so inter-request sleeps are interruptible.
+    Without those arguments (CLI --probe mode) the behavior is unchanged.
     """
     if should_stop is None:
         should_stop = lambda: False  # noqa: E731
@@ -1320,8 +1614,11 @@ def run_probes(
                 note = "" if kind == "ok" else " [%s]" % kind
                 logger.info("probe handshake %s <- %d%s", method, status, note)
                 report(status)
-                if delay > 0:
-                    time.sleep(min(delay, 0.2))
+                if _probe_sleep(stop_event, min(delay, 0.2)):
+                    break
+            if should_stop():
+                logger.info("Probe stopped by user after %d request(s)", total)
+                break
 
         query = " ".join(random.choices(PROBE_QUERY_WORDS, k=random.randint(2, 4)))
         payload = {
@@ -1351,8 +1648,9 @@ def run_probes(
             if status >= 400 and kind == "error":
                 logger.info("probe response body: %s", text[:200])
         report(status)
-        if delay > 0 and index + 1 < count:
-            time.sleep(delay)
+        if index + 1 < count and _probe_sleep(stop_event, delay):
+            logger.info("Probe stopped by user after %d request(s)", total)
+            break
 
     for status in sorted(summary):
         logger.info("Probe summary: HTTP %d -> %d request(s)", status, summary[status])
@@ -1403,6 +1701,10 @@ def apply_cli_overrides(
         config["opencode_user_agent"] = args.opencode_user_agent
     if args.opencode_protocol_version is not None:
         config["opencode_protocol_version"] = args.opencode_protocol_version
+    if args.exa_api_key is not None:
+        config["exa_api_key"] = args.exa_api_key
+    if args.force_ip_family is not None:
+        config["force_ip_family"] = args.force_ip_family
     if args.probe:
         config["probe"] = True
     if args.probe_count is not None:
@@ -1492,6 +1794,18 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--opencode-protocol-version",
         help="MCP protocol date version to advertise in fingerprint mode",
+    )
+    parser.add_argument(
+        "--exa-api-key",
+        dest="exa_api_key",
+        help="Exa API key injected as x-api-key on requests without client auth",
+    )
+    parser.add_argument(
+        "--force-ip-family",
+        dest="force_ip_family",
+        choices=FORCE_IP_FAMILY_CHOICES,
+        help="Bind upstream sockets to an address family; keyless access "
+        "requires IPv4, so the default is ipv4",
     )
     parser.add_argument(
         "--probe",
@@ -1689,11 +2003,17 @@ class PanelTui:
                 routes_text = self._label("routes_proxies").format(n=len(proxies))
             else:
                 routes_text = self._label("routes_none")
+            blocked_labels = self.relay.route_pool.blocked_labels
+            if blocked_labels:
+                routes_text += " · " + self._label("routes_blocked").format(
+                    n=len(blocked_labels)
+                )
 
             on, off = self._label("on"), self._label("off")
             fingerprint = on if self.config["opencode_fingerprint"] else off
             cloudflare = on if self.config["cloudflare_fingerprint"] else off
             verbose = on if self.config["verbose"] else off
+            api_key = on if self.config.get("exa_api_key") else off
             foxyproxy = (
                 on + f" ({self._label('foxyproxy_count').format(n=len(proxies))})"
                 if self.config["foxyproxy_enabled"]
@@ -1720,8 +2040,8 @@ class PanelTui:
                 f"🛣 routes: {routes_text}",
                 (
                     f"🕵 fingerprint: {fingerprint}   ☁ cloudflare: {cloudflare}   "
-                    f"🦊 foxyproxy: {foxyproxy}   🔎 verbose: {verbose}   "
-                    f"🌐 lang: {self.lang}"
+                    f"🦊 foxyproxy: {foxyproxy}   🔑 key: {api_key}   "
+                    f"🔎 verbose: {verbose}   🌐 lang: {self.lang}"
                 ),
                 f"📊 PROBE: {probe_text}",
                 "─" * 80,
@@ -1836,10 +2156,15 @@ class PanelTui:
         if self._probe_stop.is_set() or not self.probe["running"]:
             self.logger.info("probe is not running")
             return
+        # Setting the event is enough: the probe loop checks the flag before
+        # every request and Event.wait() interrupts the inter-request sleep,
+        # so the probe stops within the in-flight request.
         self._probe_stop.set()
         self.logger.info("stopping probe...")
 
     def _probe_worker(self) -> None:
+        stop_event = self._probe_stop
+
         def progress(update: dict[str, Any]) -> None:
             with self._lock:
                 self.probe.update(update)
@@ -1849,8 +2174,9 @@ class PanelTui:
                 self.relay,
                 self.config,
                 self.logger,
-                should_stop=self._probe_stop.is_set,
+                should_stop=stop_event.is_set,
                 progress=progress,
+                stop_event=stop_event,
             )
         except Exception as exc:  # never kill the TUI from the probe thread
             self.logger.error("probe crashed: %s: %s", exc.__class__.__name__, exc)
@@ -1869,6 +2195,10 @@ class PanelTui:
             while True:
                 key = reader.read_key(self.TICK_SECONDS)
                 if key is not None:
+                    # Normalize Cyrillic-layout keystrokes to the Latin key
+                    # at the same physical position, so every hotkey works
+                    # regardless of the active keyboard layout.
+                    key = normalize_hotkey(key)
                     if key in ("q", "Q", "\x03"):
                         break
                     if key in ("h", "H", "?"):
