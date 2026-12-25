@@ -1,7 +1,34 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
-v1.2, this revision:
+v1.3, this revision:
+  * Diagnosed 403s: the hosted endpoint is fronted by a Cloudflare WAF that
+    blocks datacenter/hosting egress ranges BEFORE any auth or MCP logic (a
+    403 with an HTML "Attention Required!" page is that block, identical with
+    a valid API key), and keyless access requires a direct IPv4 path. The
+    relay now detects the block page, classifies probe answers
+    (ok/limited/blocked/auth/error), shows a "blocked" counter in the panel
+    and prints a one-shot remediation hint (foxyproxy exit / x-api-key /
+    OAuth). Sources: exa.ai MCP docs troubleshooting section and
+    exa-labs/exa-mcp-server issue #446, both checked 2026-12-25.
+  * Probes always present the OpenCode v2 client header set, in every relay
+    mode. Previously a probe run in native mode forwarded an empty header
+    list (no Accept, no Content-Type), which reads as a bot even on a clean
+    egress and guaranteed garbage measurements.
+  * Free-tier facts re-verified against exa-labs/exa-mcp-server api/mcp.ts on
+    main (2026-12-25): LIMIT_QPS defaults to 2, LIMIT_DAILY to 50,
+    and limiting applies ONLY to tools/call — initialize,
+    notifications/initialized and tools/list stay free, so the probe
+    handshake no longer eats the daily allowance.
+  * TUI panel corruption fixed ("stopping probe...unning", log lines printed
+    over the panel): clipping is now terminal-cell aware (emoji are two
+    cells) and always reserves one column, so a clipped line can never
+    auto-wrap and desync the counted panel height from the visual one.
+  * The relay path logs a one-shot warning when upstream answers with the
+    Cloudflare 403 block page, instead of silently relaying HTML to the MCP
+    client.
+
+v1.2, previous revision:
   * Interactive TUI panel redraws IN PLACE (ANSI cursor lift + panel redraw,
     the mozvpn "per-line panel redraw" pattern). Startup logs, request logs
     and probe logs appear above the panel; the panel itself is printed once
@@ -32,6 +59,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,7 +76,7 @@ except ModuleNotFoundError:
     )
     raise SystemExit(2) from None
 
-RELAY_VERSION = "1.2"
+RELAY_VERSION = "1.3"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -75,11 +103,12 @@ DEFAULT_USER_AGENTS: list[str] = [
     OPENCODE_V2_USER_AGENT,
 ]
 
-# Default probe count: the documented keyless allowance of the hosted Exa
-# MCP endpoint for a single IP. The exa-mcp-server sources (api/mcp.ts,
-# checked 2026-12) rate-limit anonymous access to 2 queries per second and
-# 50 requests per day; re-check https://exa.ai/docs and override with
-# --probe-count if the published numbers change.
+# Default probe count: matches the keyless free allowance defaults of the
+# hosted endpoint. Verified against exa-labs/exa-mcp-server api/mcp.ts on
+# main (2026-12-25): LIMIT_QPS defaults to 2 and LIMIT_DAILY to
+# 50, and limiting applies ONLY to tools/call — initialize,
+# notifications/initialized and tools/list are free. Override with
+# --probe-count if Exa changes the published defaults.
 DEFAULT_PROBE_COUNT = 50
 
 # Fixed upstream path used by the hosted Exa MCP streamable HTTP endpoint.
@@ -144,6 +173,19 @@ SENSITIVE_HEADERS = {
 
 BODY_PREVIEW_BYTES = 512
 
+
+def is_cloudflare_block_page(content: bytes) -> bool:
+    """Recognize a Cloudflare WAF interstitial ("Attention Required!" page).
+
+    Exa fronts mcp.exa.ai with Cloudflare, and hosting/datacenter egress
+    ranges are blocked before any MCP or API logic runs — the block is
+    byte-identical with a valid API key or a browser User-Agent, so a 403
+    whose body is this HTML page means the request never reached Exa at all.
+    """
+    head = content[:4096].lower().lstrip()
+    return head.startswith(b"<!doctype html") and b"cloudflare" in head
+
+
 # Panel texts. [L] cycles the language; every label is looked up live, so a
 # language switch repaints the panel in the new language.
 TUI_LABELS: dict[str, dict[str, str]] = {
@@ -154,12 +196,12 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "off": "off",
         "probe_idle": "idle (press P to start)",
         "probe_running": (
-            "running {done}/{total} · limited {limited} · errors {errors} · "
-            "last {last} · {elapsed:.0f}s (press S to stop)"
+            "running {done}/{total} · limited {limited} · blocked {blocked} · "
+            "errors {errors} · last {last} · {elapsed:.0f}s (press S to stop)"
         ),
         "probe_done": (
-            "done {done} req · limited {limited} · errors {errors} · "
-            "{elapsed:.0f}s (press P to restart)"
+            "done {done} req · limited {limited} · blocked {blocked} · "
+            "errors {errors} · {elapsed:.0f}s (press P to restart)"
         ),
         "routes_native": "native (direct requests from your own IP, no proxy)",
         "routes_native_and": " + {n} foxyproxy",
@@ -178,12 +220,12 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "off": "выкл",
         "probe_idle": "простаивает (нажмите P для запуска)",
         "probe_running": (
-            "идёт {done}/{total} · лимит {limited} · ошибки {errors} · "
-            "последний {last} · {elapsed:.0f}с (S — остановить)"
+            "идёт {done}/{total} · лимит {limited} · блок {blocked} · "
+            "ошибки {errors} · последний {last} · {elapsed:.0f}с (S — остановить)"
         ),
         "probe_done": (
-            "готово: {done} запр. · лимит {limited} · ошибки {errors} · "
-            "{elapsed:.0f}с (P — запустить снова)"
+            "готово: {done} запр. · лимит {limited} · блок {blocked} · "
+            "ошибки {errors} · {elapsed:.0f}с (P — запустить снова)"
         ),
         "routes_native": "native (запросы напрямую с вашего IP, без прокси)",
         "routes_native_and": " + {n} foxyproxy",
@@ -209,8 +251,12 @@ TUI_HELP: dict[str, list[str]] = {
         "               in foxyproxy_paths; [X] toggles them without a restart.",
         "  user_agents  Every request takes the next User-Agent from the config list",
         "               (round-robin) instead of one fixed OpenCode v2 User-Agent.",
-        "  probe        Randomized keyless search calls that measure the free tier:",
-        "               the hosted endpoint allows about 50 req/day and 2 req/s per IP.",
+        "  probe        Randomized keyless web_search_exa calls against the free tier",
+        "               (defaults in api/mcp.ts: 50/day, 2 QPS; only tools/call",
+        "               counts). Probes always send the OpenCode v2 header set.",
+        "  blocked      403 + Cloudflare HTML page = this egress IP is WAF-blocked;",
+        "               JSON 401/403 = Exa auth gate. Fix: [X] foxyproxy exit, or",
+        "               attach an API key (x-api-key / ?exaApiKey=) / OAuth (?login).",
         "  verbose      Per-request logging above the panel (secrets redacted).",
     ],
     "ru": [
@@ -224,8 +270,12 @@ TUI_HELP: dict[str, list[str]] = {
         "               указанных в foxyproxy_paths; [X] переключает их без перезапуска.",
         "  user_agents  Каждый запрос берёт следующий User-Agent из списка в конфиге",
         "               (по кругу) вместо одного фиксированного User-Agent OpenCode v2.",
-        "  probe        Случайные безключевые поисковые запросы для измерения лимитов:",
-        "               hosted-endpoint разрешает около 50 запр./сутки и 2 запр./с на IP.",
+        "  probe        Случайные keyless-вызовы web_search_exa для проверки free tier",
+        "               (дефолты api/mcp.ts: 50/сутки, 2 QPS; лимитируется только",
+        "               tools/call). Всегда отправляют набор заголовков OpenCode v2.",
+        "  blocked      403 + HTML-страница Cloudflare = WAF-блок этого IP;",
+        "               JSON 401/403 = auth-гейт Exa. Лечение: [X] foxyproxy, либо",
+        "               ключ (x-api-key / ?exaApiKey=) / OAuth (?login).",
         "  verbose      Построчное логирование запросов над панелью (секреты скрыты).",
     ],
 }
@@ -383,6 +433,8 @@ class ExaMcpRelay:
         self.ua_rotator = UserAgentRotator(list(config["user_agents"]))
         self._logger = logger
         self._loop = SharedEventLoop()
+        # One-shot flag: the Cloudflare-block diagnosis is logged only once.
+        self._cloudflare_block_reported = False
         # Precompute retry policy once instead of rebuilding sets per request.
         self._retry_statuses = set(config["retry_statuses"])
         self._retry_methods = set(config["retry_methods"])
@@ -532,6 +584,8 @@ class ExaMcpRelay:
         path: str,
         body: bytes,
         client_headers: list[tuple[str, str]],
+        fingerprint: Optional[bool] = None,
+        cloudflare: Optional[bool] = None,
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         route = self.route_pool.next()
         self._logger.debug("route: %s", route.label)
@@ -547,7 +601,10 @@ class ExaMcpRelay:
                 method,
                 self.target_base + path,
                 content=body if body else None,
-                headers=self.build_headers(client_headers, body),
+                headers=self.build_headers(
+                    client_headers, body,
+                    fingerprint=fingerprint, cloudflare=cloudflare,
+                ),
             )
             content = await response.aread()
             return response.status_code, list(response.headers.multi_items()), content
@@ -598,6 +655,19 @@ class ExaMcpRelay:
         self._logger.error("%s", message)
         error_body = json.dumps({"error": message}).encode("utf-8")
         return 502, [("Content-Type", "application/json")], error_body
+
+    def warn_cloudflare_block(self) -> None:
+        """Log the 403-blocked diagnosis once per process (every route hits it)."""
+        if self._cloudflare_block_reported:
+            return
+        self._cloudflare_block_reported = True
+        self._logger.warning(
+            "upstream returned a Cloudflare 403 block page: this egress IP is "
+            "blocked before auth (keyless access needs a direct IPv4 path; "
+            "datacenter/hosting ranges are WAF-blocked). Route via foxyproxy "
+            "[X] with a different exit, or attach an Exa API key "
+            "(x-api-key header / ?exaApiKey=) / OAuth (?login)."
+        )
 
     def close(self) -> None:
         self._loop.close()
@@ -746,6 +816,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.logger.error("relay failure: %s: %s", exc.__class__.__name__, exc)
             self._send_json_error(502, "Relay internal error")
             return
+
+        if status == 403 and is_cloudflare_block_page(content):
+            self.relay.warn_cloudflare_block()
 
         self.logger.debug(
             "response %s %s <- %d (%d bytes, %.0f ms)",
@@ -943,13 +1016,6 @@ def validate_config(config: dict[str, Any]) -> None:
         or not 0 <= float(config["probe_delay_seconds"]) <= 60
     ):
         raise ConfigError("probe_delay_seconds must be a number from 0 to 60")
-    if config["probe"] and not (
-        config["opencode_fingerprint"] or config["cloudflare_fingerprint"]
-    ):
-        raise ConfigError(
-            "probe mode requires a fingerprint: --opencode-fingerprint "
-            "or --cloudflare-fingerprint"
-        )
 
 
 def resolve_user_agent(config: dict[str, Any]) -> str:
@@ -1091,16 +1157,60 @@ PROBE_QUERY_WORDS = (
 )
 
 
+def classify_probe_result(status: int, body: bytes) -> str:
+    """Bucket one probe answer so the panel and the summary stay meaningful.
+
+    ok         a 2xx MCP answer
+    limited    HTTP 429 or an RPC-level "limit" error (the free tier is spent)
+    blocked    a Cloudflare HTML block page: the egress IP never reached Exa
+               (keyless access requires a direct IPv4 path, and datacenter or
+               hosting ranges are WAF-blocked before any auth or MCP logic)
+    auth       JSON 401/403 from Exa's own gate (OAuth-forced clients, or a
+               keyless network path the server cannot verify) — same remedy
+               as "blocked": different egress, an API key, or OAuth
+    error      any other non-2xx answer
+    transport  the request never produced an HTTP status
+    """
+    if status < 0:
+        return "transport"
+    head = body[:4096].lower()
+    if status == 429:
+        return "limited"
+    if is_cloudflare_block_page(body):
+        return "blocked"
+    if status in (401, 403):
+        return "auth"
+    if b'"error"' in head and b"limit" in head:
+        return "limited"
+    if 200 <= status < 300:
+        return "ok"
+    return "error"
+
+
+BLOCKED_REMEDY_HINT = (
+    "probe hint: 403/401 answers mean the request never got a free-tier "
+    "answer - this egress IP is Cloudflare-blocked or keyless access is "
+    "refused for this network path (keyless needs a direct IPv4). Remedies: "
+    "route via foxyproxy [X] with a residential exit, or attach an Exa API "
+    "key (x-api-key header or ?exaApiKey=) / OAuth (?login)."
+)
+
+
 def probe_send(
     relay: ExaMcpRelay, payload: dict[str, Any], timeout: float, logger: RelayLogger
 ) -> tuple[int, bytes]:
     """Send one probe request bypassing retries to observe raw upstream behavior."""
     body = json.dumps(payload).encode("utf-8")
-    # An empty client header list: in fingerprint mode the relay itself
-    # applies the configured header set to whatever it forwards.
+    # An empty client header list would reach the upstream with no Accept or
+    # Content-Type in native mode, which reads as a bot even on a clean
+    # egress; probes therefore always force the OpenCode v2 header set.
     try:
         status, _, content = relay._loop.run(
-            relay.attempt_once("POST", PROBE_PATH, body, []), timeout=timeout
+            relay.attempt_once(
+                "POST", PROBE_PATH, body, [],
+                fingerprint=True, cloudflare=False,
+            ),
+            timeout=timeout,
         )
         return status, content
     except (httpx.HTTPError, OSError) as exc:
@@ -1131,6 +1241,9 @@ def run_probes(
     total = 0
     errors = 0
     limited = 0
+    blocked = 0
+    auth = 0
+    hinted_blocked = False
     started = time.monotonic()
 
     def report(last_status: Optional[int] = None) -> None:
@@ -1140,11 +1253,33 @@ def run_probes(
                     "total": count,
                     "done": total,
                     "limited": limited,
+                    # The panel shows one "blocked" bucket that folds in the
+                    # JSON auth gate; the log lines keep them distinguishable.
+                    "blocked": blocked + auth,
                     "errors": errors,
                     "last_status": last_status,
                     "elapsed": time.monotonic() - started,
                 }
             )
+
+    def tally(status: int, body: bytes) -> str:
+        """Count one answer and return its classification for log notes."""
+        nonlocal errors, limited, blocked, auth, hinted_blocked
+        if status < 0:
+            errors += 1
+            return "transport"
+        summary[status] = summary.get(status, 0) + 1
+        kind = classify_probe_result(status, body)
+        if kind == "limited":
+            limited += 1
+        elif kind == "blocked":
+            blocked += 1
+        elif kind == "auth":
+            auth += 1
+        if kind in ("blocked", "auth") and not hinted_blocked:
+            hinted_blocked = True
+            logger.info("%s", BLOCKED_REMEDY_HINT)
+        return kind
 
     logger.info("Probe target: %s%s", relay.target_base, PROBE_PATH)
     report()
@@ -1156,6 +1291,8 @@ def run_probes(
         if index == 0:
             # Open the session the way opencode v2 does: initialize, the
             # initialized notification, then a tools/list discovery call.
+            # api/mcp.ts limits only tools/call, so this handshake is
+            # free of the daily allowance.
             handshake = (
                 (
                     0,
@@ -1177,13 +1314,11 @@ def run_probes(
                     payload["id"] = request_id
                 if params is not None:
                     payload["params"] = params
-                status, _ = probe_send(relay, payload, timeout, logger)
+                status, body = probe_send(relay, payload, timeout, logger)
                 total += 1
-                if status < 0:
-                    errors += 1
-                else:
-                    summary[status] = summary.get(status, 0) + 1
-                logger.info("probe handshake %s <- %d", method, status)
+                kind = tally(status, body)
+                note = "" if kind == "ok" else " [%s]" % kind
+                logger.info("probe handshake %s <- %d%s", method, status, note)
                 report(status)
                 if delay > 0:
                     time.sleep(min(delay, 0.2))
@@ -1200,24 +1335,20 @@ def run_probes(
         }
         status, body = probe_send(relay, payload, timeout, logger)
         total += 1
-        if status < 0:
-            errors += 1
+        kind = tally(status, body)
+        if kind == "transport":
             logger.info(
                 "probe %d/%d query=%r <- transport error", index + 1, count, query
             )
         else:
-            summary[status] = summary.get(status, 0) + 1
             text = body.decode("utf-8", "replace")
-            # Exa reports keyless throttling as HTTP 429 or as an RPC-level
-            # "limit" error; count both so the summary is meaningful.
-            limited_hit = status == 429 or "limit" in text.lower()
-            if limited_hit:
-                limited += 1
-            note = " [limited]" if limited_hit else ""
+            note = "" if kind == "ok" else " [%s]" % kind
             logger.info(
                 "probe %d/%d query=%r <- %d%s", index + 1, count, query, status, note
             )
-            if status >= 400:
+            # The block/auth hint already explains HTML 403s and JSON 401/403;
+            # dump bodies only for the remaining error kinds.
+            if status >= 400 and kind == "error":
                 logger.info("probe response body: %s", text[:200])
         report(status)
         if delay > 0 and index + 1 < count:
@@ -1226,11 +1357,12 @@ def run_probes(
     for status in sorted(summary):
         logger.info("Probe summary: HTTP %d -> %d request(s)", status, summary[status])
     logger.info(
-        "Probe summary: %d request(s), %d transport error(s), "
-        "%d limited, %.1fs elapsed",
+        "Probe summary: %d request(s), %d transport error(s), %d limited, "
+        "%d blocked/auth, %.1fs elapsed",
         total,
         errors,
         limited,
+        blocked + auth,
         time.monotonic() - started,
     )
     return 0
@@ -1505,6 +1637,7 @@ class PanelTui:
             "total": 0,
             "done": 0,
             "limited": 0,
+            "blocked": 0,
             "errors": 0,
             "last_status": None,
             "elapsed": 0.0,
@@ -1520,8 +1653,23 @@ class PanelTui:
         return TUI_LABELS[self.lang][key]
 
     def _clip(self, line: str) -> str:
-        width = shutil.get_terminal_size((100, 30)).columns
-        return line[:width]
+        # Clip by display cells, not characters, and keep one column spare.
+        # Emoji are two cells wide, and a line that is exactly `columns`
+        # cells long auto-wraps; the extra visual row desyncs the counted
+        # panel height from the real one, so every later cursor lift lands
+        # one line off (the "stopping probe...unning" corruption).
+        columns = max(shutil.get_terminal_size((100, 30)).columns - 1, 8)
+        out: list[str] = []
+        cells = 0
+        for char in line:
+            if unicodedata.combining(char):
+                continue
+            char_cells = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            if cells + char_cells > columns:
+                break
+            out.append(char)
+            cells += char_cells
+        return "".join(out)
 
     # ---------------------------------------------------------------- render
 
@@ -1673,6 +1821,7 @@ class PanelTui:
                 "total": int(self.config["probe_count"]),
                 "done": 0,
                 "limited": 0,
+                "blocked": 0,
                 "errors": 0,
                 "last_status": None,
                 "elapsed": 0.0,
