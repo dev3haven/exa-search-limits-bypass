@@ -13,11 +13,14 @@ It provides:
 ## Requirements
 
 - Python 3.10 or newer.
-- Python packages: `httpx[socks]==0.29.0` (which includes `socksio==1.0.0`)
-  and `cryptography==50.0.2` for the built-in WARP tunnel.
+- Pinned Python packages: `httpx[socks]==0.29.0` (which includes
+  `socksio==1.0.0`) and `cryptography==50.0.2` for the built-in WARP tunnel
+  (`cryptography==46.0.3` on Windows, which still ships win32 and win_arm64
+  wheels).
 
-```powershell
+```sh
 python -m pip install "httpx[socks]==0.29.0" "cryptography==50.0.2"
+# Windows: python -m pip install "httpx[socks]==0.29.0" "cryptography==46.0.3"
 ```
 
 ## Quick start
@@ -252,6 +255,65 @@ Cloudflare account, login, Exa API key, or OAuth is used for WARP itself.
   requests. With unlimited defaults a probe against a fully blocked path will
   keep rotating; stop it with `S` in the TUI or Ctrl+C in the console, or set
   a finite `--warp-rotation-attempts` value.
+
+## Docker, Compose and CI
+
+The project ships a lightweight Alpine Dockerfile, a Compose stack, and a GitHub Actions workflow. The image uses the digest-pinned `python:3.15.1-alpine3.24` base, installs only the pinned dependencies (`httpx[socks]==0.29.0` and `cryptography==50.0.2`), runs as non-root user `app` (uid/gid `1000`), persists state under `/data`, and stops gracefully on `SIGTERM`.
+
+### Docker image
+
+Build the image locally:
+
+```sh
+docker build -t exa-search-limits-bypass:1.7.4 .
+```
+
+The image exposes port `8947` and declares `/data` as a volume. The entrypoint is `python -u /app/exa-search-limits-bypass.py` with `--no-tui` by default.
+
+### Docker Compose
+
+Start the relay with the default configuration:
+
+```sh
+docker compose up -d --build
+docker compose logs -f
+docker compose ps
+docker compose down
+```
+
+By default the relay listens on host `127.0.0.1:8947` and container `0.0.0.0:8947` and is available to OpenCode at `http://127.0.0.1:8947/mcp`. The stack mounts `./data:/data`:
+
+- `data/foxyproxy.json` is an empty file included with the project. It is accepted without errors by the script (`Loaded 0 proxies from /data/foxyproxy.json`) and leaves the native route active in `auto` mode.
+- `data/exa-proxy.config.json` is generated in the mounted volume on first start and used by the script on every start. It is rewritten with the effective settings after environment overrides are applied, so the config in the volume always matches the running container configuration.
+- WARP runtime state (`exa-warp.account.json` and `exa-warp.conf` once WARP is enabled) is also stored under `/data`.
+
+FoxyProxy is disabled by default (`EXA_RELAY_FOXYPROXY_ENABLED=false`, `EXA_RELAY_ROUTING_MODE=auto`, `EXA_RELAY_USE_NATIVE_IP=true`). To use FoxyProxy, put a FoxyProxy Standard JSON export at `./data/foxyproxy.json` and either:
+
+- enable it together with the native route in `auto` mode: `EXA_RELAY_FOXYPROXY_ENABLED=true`; or
+- select a preset mode with `EXA_RELAY_ROUTING_MODE=foxyproxy_only` (FoxyProxy routes only) or `EXA_RELAY_ROUTING_MODE=foxyproxy_warp` (FoxyProxy plus anonymous WARP routes). Preset modes disable the native IP route and require at least one active HTTP or SOCKS5 proxy in the file.
+
+All script configuration keys are exposed in `compose.yaml` as `EXA_RELAY_<UPPER_KEY>` environment variables with their default values, for example `EXA_RELAY_LISTEN`, `EXA_RELAY_TARGET`, `EXA_RELAY_ROUTING_MODE`, `EXA_RELAY_USE_NATIVE_IP`, `EXA_RELAY_FOXYPROXY_ENABLED`, `EXA_RELAY_FOXYPROXY_PATHS`, `EXA_RELAY_USER_AGENT`, `EXA_RELAY_USER_AGENTS`, `EXA_RELAY_ATTEMPTS`, `EXA_RELAY_RETRY_STATUSES`, `EXA_RELAY_WARP_ENABLED`, `EXA_RELAY_WARP_ROTATE`, `EXA_RELAY_WARP_ROTATION_ATTEMPTS`, `EXA_RELAY_PROBE_COUNT`, and `EXA_RELAY_VERBOSE`. Every entry is written as `${EXA_RELAY_<KEY>:-<default>}`, so any value can be overridden from the host environment or a `.env` file while keeping the default visible in the Compose file. Nullable settings (`EXA_RELAY_USER_AGENT_FILE`, `EXA_RELAY_OPENCODE_USER_AGENT`, `EXA_RELAY_EXA_API_KEY`) accept an empty value and are stored as `null` in the config.
+
+Useful Compose overrides:
+
+```sh
+EXA_RELAY_FOXYPROXY_ENABLED=true docker compose up -d --build
+EXA_RELAY_ROUTING_MODE=foxyproxy_only EXA_RELAY_WARP_ENABLED=false docker compose up -d --build
+EXA_RELAY_PORT=19000 EXA_RELAY_BIND_ADDRESS=127.0.0.1 docker compose up -d
+```
+
+Other container settings include `read_only: true`, a small `/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`, `init`, `pids_limit: 256`, a TCP healthcheck on `EXA_RELAY_LISTEN`, `stop_grace_period: 15s`, and bounded `json-file` logging. The container user can be changed with `EXA_RELAY_UID` and `EXA_RELAY_GID` if the mounted `./data` directory is owned by another uid/gid. Because the root filesystem is read-only, runtime files are written only to `/data` and `/tmp`.
+
+### GitHub Actions CI
+
+`.github/workflows/ci.yml` runs on pushes to `main` and `release/**`, version tags, pull requests, published releases, and manual dispatch:
+
+- `build-windows`, `build-linux-glibc`, and `build-linux-musl` build standalone Nuitka executables for Windows (`windows-x86_64`, `windows-x86`, `windows-arm64`), glibc Linux (`linux-x86_64`, `linux-x86`, `linux-armv8`, `linux-armv9`), and musl Linux (the same four targets). Every job runs natively: Windows on `windows-2025` or `windows-11-arm`, Linux inside pinned `python:3.15.1-slim-trixie` or `python:3.15.1-alpine3.24` containers on `ubuntu-24.04` or `ubuntu-24.04-arm`. No QEMU is used. Each binary is smoke-tested with `--help` and uploaded as an artifact named `exa-search-limits-bypass-<target>-<libc-tag>[.exe]` (`glibc2.41-ubuntu26.04`, `musl1.2.6-alpine3.24`, or `ucrt-win10`).
+- `docker` builds the image natively per platform (`linux/amd64` on `ubuntu-24.04`, `linux/arm64` on `ubuntu-24.04-arm`) and pushes each image by digest on non-PR events; `docker-manifest` merges the digests into one multi-architecture manifest published to `ghcr.io/<owner>/<repo>` with branch, PR, semver, and SHA tags plus SBOM and provenance.
+- `compose-smoke` checks Python syntax and `docker compose config --quiet`, starts the stack, waits for the container to become healthy, verifies that `data/exa-proxy.config.json` is created as valid JSON, prints logs, and always tears the stack down.
+- `release-assets` verifies that all 11 portable binaries are present before attaching them to the GitHub release on tag pushes, published releases, or a manual dispatch with `release_tag`.
+
+Every Docker image is pinned to an exact version and digest, including the Buildx builder image, and all actions are pinned to exact versions. Pull requests validate every build without pushing images or attaching release assets.
 
 ## Configuration reference
 
