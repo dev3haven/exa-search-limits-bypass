@@ -1,0 +1,605 @@
+name: CI
+
+# Builds portable standalone executables (Nuitka) for Windows, glibc Linux and
+# musl Linux, builds and publishes the multi-platform Docker image, and runs the
+# Compose smoke test.
+#
+# Portability and speed policy:
+#   * Every build runs on a native runner; QEMU is never used. Linux binaries
+#     are compiled inside pinned official Python containers whose platform
+#     matches the runner (linux/amd64 and linux/386 on ubuntu-24.04, where the
+#     x86_64 kernel executes 32-bit code natively; linux/arm64 on
+#     ubuntu-24.04-arm). ARMv9 builds use the ARMv9 runner for both compiling
+#     and smoke testing. The Docker image is built per platform on native
+#     runners and the digests are merged into one multi-arch manifest.
+#   * All container images are pinned to an exact version and digest:
+#     python:3.15.1-slim-trixie (Debian 13, glibc 2.41) and
+#     python:3.15.1-alpine3.24 (Alpine 3.24, musl 1.2.6) produce the Linux
+#     binaries; moby/buildkit:v0.35.2 runs the Buildx builder.
+#   * Android/Termux is intentionally not built: the termux/termux-docker image
+#     publishes only floating tags, so it cannot be pinned, and this desktop
+#     relay has no Android target.
+#
+# Artifact naming (one formula for every target):
+#   exa-search-limits-bypass-<target>-<libc-tag>[.exe]
+#   Linux glibc:  glibc2.41-ubuntu26.04 (built on Debian 13 trixie, runs on
+#                 Ubuntu 26.04 and any glibc >= 2.41)
+#   Linux musl:   musl1.2.6-alpine3.24
+#   Windows:      ucrt-win10 (Windows 10+)
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
+      - "release/**"
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing tag whose release receives the portable binaries. Leave empty for a pure CI build."
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: exa-search-limits-bypass
+  SCRIPT: exa-search-limits-bypass.py
+  PYTHON_VERSION: "3.15.1"
+  NUITKA_VERSION: "4.4.4"
+  ORDERED_SET_VERSION: "4.1.0"
+  ZSTANDARD_VERSION: "0.26.0"
+  FILE_VERSION: "1.7.4.0"
+  PYTHON_GLIBC_IMAGE: "python:3.15.1-slim-trixie@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51"
+  PYTHON_MUSL_IMAGE: "python:3.15.1-alpine3.24@sha256:54448f67d7c31c39e5cdd3ea2d6382395ce142806c284425f8e897d78a0465b3"
+  BUILDKIT_IMAGE: "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+  BUILD_LINUX_SH: |
+    set -eu
+    TARGET="$1"
+    TAG="$2"
+    MARCH="$3"
+
+    if [ -f /etc/alpine-release ]; then
+      apk add --no-cache build-base ca-certificates ccache curl file libffi-dev linux-headers musl-utils openssl-dev pkgconf
+      if [ "$TARGET" = "linux-x86" ]; then
+        apk add --no-cache rust cargo
+      fi
+    else
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates ccache curl file gcc g++ libffi-dev make pkg-config libssl-dev
+      rm -rf /var/lib/apt/lists/*
+    fi
+
+    curl -fsSL -o /tmp/patchelf.tar.gz https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.19.3.tar.gz
+    echo "fac76a3c0b730e8d53ea1d10cd6015322d78c9900af91736f2cca51d5837b612  /tmp/patchelf.tar.gz" | sha256sum -c -
+    tar -xzf /tmp/patchelf.tar.gz -C /tmp
+    cd /tmp/patchelf-0.19.3
+    ./configure --prefix=/usr/local
+    make -j4
+    make install
+    patchelf --version
+
+    python -m pip install --no-cache-dir "httpx[socks]==0.29.0" "cryptography==50.0.2" "nuitka==${NUITKA_VERSION}" "ordered-set==${ORDERED_SET_VERSION}"
+    python -m pip install --no-cache-dir "zstandard==${ZSTANDARD_VERSION}" || echo "zstandard unavailable; continuing without it"
+    python -c "import httpx, httpcore, cryptography; print('deps ok')"
+
+    cd /src
+    export CCFLAGS="${MARCH}"
+    export LDFLAGS="${MARCH}"
+    python -m nuitka \
+      --standalone --onefile --lto=yes \
+      --include-package=httpx --include-package=httpcore --include-package=cryptography --include-package=socksio \
+      --jobs=4 --output-dir=build --output-filename="${APP_NAME}-${TARGET}-${TAG}" \
+      --remove-output --assume-yes-for-downloads \
+      "${SCRIPT}"
+    file "build/${APP_NAME}-${TARGET}-${TAG}"
+    "./build/${APP_NAME}-${TARGET}-${TAG}" --help >/dev/null
+    echo "Built ${APP_NAME}-${TARGET}-${TAG}"
+
+jobs:
+  build-windows:
+    name: Build ${{ matrix.target }} (${{ matrix.libc }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: windows-x86_64
+            python_arch: x64
+            libc: "UCRT, Windows 10+"
+            tag: ucrt-win10
+          - os: windows-11-arm
+            target: windows-arm64
+            python_arch: arm64
+            libc: "UCRT, Windows 10+"
+            tag: ucrt-win10
+          - os: windows-2025
+            target: windows-x86
+            python_arch: x86
+            libc: "UCRT, Windows 10+"
+            tag: ucrt-win10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }} (${{ matrix.python_arch }})
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.python_arch }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "httpx[socks]==0.29.0" "cryptography==46.0.3"
+          python -m pip install --no-cache-dir \
+            "nuitka==${NUITKA_VERSION}" "ordered-set==${ORDERED_SET_VERSION}"
+          # zstandard only compresses the onefile payload; the build stays valid
+          # (uncompressed) when the pinned package cannot be installed.
+          python -m pip install --no-cache-dir "zstandard==${ZSTANDARD_VERSION}" || \
+            echo "WARNING: zstandard==${ZSTANDARD_VERSION} install failed; the onefile payload will be uncompressed."
+          python -c "import httpx, httpcore, cryptography; from importlib.metadata import version; print('httpx', version('httpx'), '| httpcore', version('httpcore'), '| cryptography', version('cryptography'))"
+
+      - name: Compile with Nuitka (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m nuitka `
+            --standalone `
+            --onefile `
+            --lto=yes `
+            --include-package=httpx `
+            --include-package=httpcore `
+            --include-package=cryptography `
+            --include-package=socksio `
+            --jobs=4 `
+            --output-dir=build `
+            --output-filename="${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}.exe" `
+            --company-name="${{ env.APP_NAME }}" `
+            --product-name="${{ env.APP_NAME }}" `
+            --file-description="${{ env.APP_NAME }} portable relay" `
+            --file-version="${{ env.FILE_VERSION }}" `
+            --product-version="${{ env.FILE_VERSION }}" `
+            --copyright="${{ env.APP_NAME }}" `
+            --windows-console-mode=force `
+            --remove-output `
+            --assume-yes-for-downloads `
+            "${{ env.SCRIPT }}"
+
+      - name: Smoke test binary (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "build/${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}.exe"
+          if (-not (Test-Path $bin)) { throw "Binary not found: $bin" }
+          & $bin --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "smoke test failed: $bin --help exited with $LASTEXITCODE"
+          }
+          Write-Host "smoke: $bin --help exited 0"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}
+          path: build/${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux-glibc:
+    name: Build ${{ matrix.target }} (${{ matrix.libc }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            target: linux-x86_64
+            march: ""
+            libc: "glibc 2.41, Ubuntu 26.04"
+            tag: glibc2.41-ubuntu26.04
+          - os: ubuntu-24.04
+            platform: linux/386
+            target: linux-x86
+            march: ""
+            libc: "glibc 2.41, Ubuntu 26.04"
+            tag: glibc2.41-ubuntu26.04
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            target: linux-armv8
+            march: ""
+            libc: "glibc 2.41, Ubuntu 26.04"
+            tag: glibc2.41-ubuntu26.04
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            target: linux-armv9
+            march: "-march=armv9-a"
+            libc: "glibc 2.41, Ubuntu 26.04"
+            tag: glibc2.41-ubuntu26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Compile with Nuitka (Debian 13 trixie container, ${{ matrix.platform }})
+        run: |
+          set -euo pipefail
+          # --dns overrides the runner's systemd-resolved stub (127.0.0.53),
+          # which is unreachable from inside the container network namespace.
+          docker run --rm \
+            --platform ${{ matrix.platform }} \
+            --dns 8.8.8.8 --dns 1.1.1.1 \
+            -e APP_NAME -e SCRIPT -e NUITKA_VERSION -e ORDERED_SET_VERSION -e ZSTANDARD_VERSION -e BUILD_LINUX_SH \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            "$PYTHON_GLIBC_IMAGE" \
+            sh -c "$BUILD_LINUX_SH" -- "${{ matrix.target }}" "${{ matrix.tag }}" "${{ matrix.march }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}
+          path: build/${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux-musl:
+    name: Build ${{ matrix.target }} (${{ matrix.libc }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            target: linux-x86_64
+            march: ""
+            libc: "musl 1.2.6, Alpine 3.24"
+            tag: musl1.2.6-alpine3.24
+          - os: ubuntu-24.04
+            platform: linux/386
+            target: linux-x86
+            march: ""
+            libc: "musl 1.2.6, Alpine 3.24"
+            tag: musl1.2.6-alpine3.24
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            target: linux-armv8
+            march: ""
+            libc: "musl 1.2.6, Alpine 3.24"
+            tag: musl1.2.6-alpine3.24
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            target: linux-armv9
+            march: "-march=armv9-a"
+            libc: "musl 1.2.6, Alpine 3.24"
+            tag: musl1.2.6-alpine3.24
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Compile with Nuitka (Alpine 3.24 container, ${{ matrix.platform }})
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --platform ${{ matrix.platform }} \
+            --dns 8.8.8.8 --dns 1.1.1.1 \
+            -e APP_NAME -e SCRIPT -e NUITKA_VERSION -e ORDERED_SET_VERSION -e ZSTANDARD_VERSION -e BUILD_LINUX_SH \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            "$PYTHON_MUSL_IMAGE" \
+            sh -c "$BUILD_LINUX_SH" -- "${{ matrix.target }}" "${{ matrix.tag }}" "${{ matrix.march }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}
+          path: build/${{ env.APP_NAME }}-${{ matrix.target }}-${{ matrix.tag }}
+          if-no-files-found: error
+          retention-days: 14
+
+  docker:
+    name: Docker image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Resolve lowercase image reference
+        id: image
+        run: |
+          set -euo pipefail
+          echo "ref=ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ steps.image.outputs.ref }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build image (${{ matrix.platform }})
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.image.outputs.ref) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          provenance: ${{ github.event_name != 'pull_request' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build.outputs.digest }}"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "ERROR: build produced no valid digest: ${digest}" >&2; exit 1 ;;
+          esac
+          mkdir -p digests
+          printf '%s\n' "$digest" > "digests/${{ matrix.arch }}.txt"
+
+      - name: Upload image digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    name: Publish multi-platform Docker manifest
+    needs: docker
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Resolve lowercase image reference
+        id: image
+        run: |
+          set -euo pipefail
+          echo "ref=ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ steps.image.outputs.ref }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Download image digests
+        uses: actions/download-artifact@v8.0.2
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Create multi-platform manifest
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          images=""
+          count=0
+          for file in digests/*.txt; do
+            digest="$(tr -d '[:space:]' < "$file")"
+            case "$digest" in
+              sha256:*) ;;
+              *) echo "ERROR: invalid digest in ${file}: ${digest}" >&2; exit 1 ;;
+            esac
+            images="${images} ${IMAGE_REF}@${digest}"
+            count=$((count + 1))
+          done
+          if [ "$count" -ne 2 ]; then
+            echo "ERROR: expected 2 platform digests, found ${count}" >&2
+            exit 1
+          fi
+          tags="$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          # shellcheck disable=SC2086
+          docker buildx imagetools create ${tags} ${images}
+
+      - name: Verify manifest platforms
+        run: |
+          set -euo pipefail
+          first_tag="$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          test -n "$first_tag"
+          inspect="$(docker buildx imagetools inspect "$first_tag")"
+          printf '%s\n' "$inspect" | grep -Eq 'Platform: +linux/amd64'
+          printf '%s\n' "$inspect" | grep -Eq 'Platform: +linux/arm64'
+          echo "manifest verified: ${first_tag}"
+
+  compose-smoke:
+    name: Compose smoke test
+    runs-on: ubuntu-24.04
+    needs: docker
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Validate Compose file and Python syntax
+        run: |
+          set -euo pipefail
+          python -c "import ast, pathlib; ast.parse(pathlib.Path('exa-search-limits-bypass.py').read_text(encoding='utf-8')); print('python syntax OK')"
+          docker compose config --quiet
+
+      - name: Start stack and wait for health
+        run: |
+          set -euo pipefail
+          EXA_RELAY_UID="$(id -u)"
+          EXA_RELAY_GID="$(id -g)"
+          export EXA_RELAY_UID EXA_RELAY_GID
+          docker compose up -d --build
+          container_id="$(docker compose ps -q exa-relay)"
+          for _ in $(seq 1 60); do
+            status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container_id")"
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              docker compose logs --no-color
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container_id")" != "healthy" ]; then
+            docker compose logs --no-color
+            exit 1
+          fi
+          test -s data/exa-proxy.config.json
+          python -c "import json; json.load(open('data/exa-proxy.config.json', encoding='utf-8'))"
+          docker compose logs --no-color
+
+      - name: Stop stack
+        if: always()
+        run: |
+          set -euo pipefail
+          EXA_RELAY_UID="$(id -u)"
+          EXA_RELAY_GID="$(id -g)"
+          export EXA_RELAY_UID EXA_RELAY_GID
+          docker compose down --volumes --remove-orphans
+
+  release-assets:
+    name: Attach portable binaries to release
+    needs: [build-windows, build-linux-glibc, build-linux-musl]
+    if: >
+      startsWith(github.ref, 'refs/tags/v') ||
+      startsWith(github.ref, 'refs/tags/release/') ||
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all portable binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          pattern: exa-search-limits-bypass-*
+          merge-multiple: true
+
+      - name: Verify the complete binary set
+        run: |
+          set -euo pipefail
+          expected=(
+            "exa-search-limits-bypass-windows-x86_64-ucrt-win10.exe"
+            "exa-search-limits-bypass-windows-x86-ucrt-win10.exe"
+            "exa-search-limits-bypass-windows-arm64-ucrt-win10.exe"
+            "exa-search-limits-bypass-linux-x86_64-glibc2.41-ubuntu26.04"
+            "exa-search-limits-bypass-linux-x86-glibc2.41-ubuntu26.04"
+            "exa-search-limits-bypass-linux-armv8-glibc2.41-ubuntu26.04"
+            "exa-search-limits-bypass-linux-armv9-glibc2.41-ubuntu26.04"
+            "exa-search-limits-bypass-linux-x86_64-musl1.2.6-alpine3.24"
+            "exa-search-limits-bypass-linux-x86-musl1.2.6-alpine3.24"
+            "exa-search-limits-bypass-linux-armv8-musl1.2.6-alpine3.24"
+            "exa-search-limits-bypass-linux-armv9-musl1.2.6-alpine3.24"
+          )
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ ! -f "dist/$f" ]; then
+              echo "ERROR: expected binary is missing: dist/$f" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "ERROR: binary set is incomplete; refusing to attach a partial release" >&2
+            exit 1
+          fi
+          echo "All ${#expected[@]} expected binaries are present:"
+          ls -1 dist/exa-search-limits-bypass-*
+
+      - name: Attach binaries (tag push or published release)
+        if: github.event_name == 'push' || github.event_name == 'release'
+        uses: softprops/action-gh-release@v3.1.1
+        with:
+          files: dist/exa-search-limits-bypass-*
+          generate_release_notes: true
+
+      - name: Attach binaries (manual dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        uses: softprops/action-gh-release@v3.1.1
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          files: dist/exa-search-limits-bypass-*
+          generate_release_notes: true
