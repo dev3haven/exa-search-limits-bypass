@@ -1,6 +1,52 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.5, this revision:
+  * Root cause of the persistent Cloudflare refusals found by comparing with
+    jasonxu114514/opencode2api v1.5.2: that gateway does not beat Cloudflare
+    with headers at all. Since the "feat(egress): route free-model traffic
+    through userspace WARP" commit it carries its upstream traffic through a
+    userspace Cloudflare WARP tunnel (internal/warp: device registration
+    against api.cloudflareclient.com, WireGuard over UDP/2408, gVisor
+    netstack; adapted from sudogeeker/ai-route, MIT), so its requests leave
+    from a WARP exit that Cloudflare's own WAF does not block. No header set
+    - OpenCode v2, browser sec-ch-ua/Sec-Fetch, rotated User-Agents - can
+    cure a WAF block of the egress IP, which is exactly what the [C] mode
+    could not fix (documented here since v1.4). The missing piece was the
+    egress, not the headers.
+  * New WARP egress route replicating that approach end to end:
+      - warp_enabled turns it on. The relay registers a WARP device with
+        Cloudflare's client API (same call shape as opencode2api
+        internal/warp/registrar.go and the wgcf project: okhttp/3.12.1 +
+        CF-Client-Version a-6.3-1922, an X25519 keypair, POST /reg, PATCH
+        warp_enabled), persists the account in warp_state_file (chmod 600)
+        so restarts never re-register, and honors the registration 429 with
+        its Retry-After (12s default pause, 5min clamp - opencode2api's
+        pacing).
+      - write_warp_config emits a wgcf-style WireGuard profile for the
+        device.
+      - A userspace WireGuard-to-SOCKS5 runtime provides the tunnel without
+        root or TUN devices: by default wireproxy
+        (github.com/windtf/wireproxy, ISC; `wireproxy -c <profile>`) with
+        [Socks5] BindAddress on 127.0.0.1:25344. warp_helper names the
+        binary, warp_spawn=false uses an already-running runtime instead
+        (warp2s5, warp-plus, plain wireproxy -d, ...). WARP needs outbound
+        UDP to Cloudflare on port 2408; a network that blocks it prevents
+        the tunnel from coming up.
+      - Before the route is trusted, the exit is verified against
+        Cloudflare's trace endpoint: warp=on / warp=plus is required, the
+        verified egress IP is logged, and failures fail closed with the
+        reason (helper exit code, trace state, or timeout).
+      - The WARP SOCKS5 endpoint joins the route pool as label "warp" and
+        takes part in the existing auto-failover like any other route.
+  * Loopback bind fix required by the WARP route: force_ip_family pinned ALL
+    upstream sockets to the LAN's local address, which cannot reach a
+    loopback proxy (127.0.0.1). Binding is now skipped for loopback proxy
+    hosts; direct routes keep the documented IPv4 pin.
+  * New options: --warp/--no-warp, --warp-helper, --warp-socks5,
+    --warp-register (register + write the profile, then exit). The TUI help
+    and the status line show the WARP state.
+
 v1.4, this revision:
   * Probe stop fixed on two levels. (1) The TUI hotkeys now normalize
     Cyrillic keystrokes through the physical-key RU->EN layout map, so
@@ -72,14 +118,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import concurrent.futures
 import importlib.util
 import json
 import os
 import random
 import re
+import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -100,7 +149,7 @@ except ModuleNotFoundError:
     )
     raise SystemExit(2) from None
 
-RELAY_VERSION = "1.4"
+RELAY_VERSION = "1.5"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -147,6 +196,49 @@ PROBE_PATH = "/mcp"
 # or "ipv6" when relaying with an API key or OAuth, which work over IPv6.
 FORCE_IP_FAMILY_CHOICES = ("any", "ipv4", "ipv6")
 
+# ---------------------------------------------------------------------------
+# Cloudflare WARP egress (the opencode2api approach, see the v1.5 notes).
+#
+# opencode2api v1.5.2 survives Cloudflare-fronted upstreams because it routes
+# traffic through a userspace Cloudflare WARP tunnel (internal/warp, adapted
+# from sudogeeker/ai-route, MIT), not because of its header set. This relay
+# replicates the egress: it registers a WARP device with Cloudflare's client
+# API, writes a WireGuard profile, and drives a userspace
+# WireGuard-to-SOCKS5 runtime (wireproxy by default) whose local SOCKS5
+# endpoint becomes a normal relay route.
+# ---------------------------------------------------------------------------
+# Cloudflare WARP client API base, paired with the Android client release the
+# CF-Client-Version header below names (verified against the wgcf project and
+# opencode2api internal/warp/registrar.go, 2026-12-26).
+WARP_API_BASE = "https://api.cloudflareclient.com/v0a1922"
+WARP_API_HEADERS = {
+    "User-Agent": "okhttp/3.12.1",
+    "CF-Client-Version": "a-6.3-1922",
+    "Content-Type": "application/json",
+}
+# Registration body: the same field set opencode2api internal/warp/registrar.go
+# sends. Cloudflare rate-limits device creation with 429 + Retry-After.
+WARP_REGISTRATION_BODY: dict[str, str] = {
+    "key": "",  # filled with the fresh public key at registration time
+    "install_id": "",
+    "fcm_token": "",
+    "tos": "2021-09-14T17:00:00.000+00:00",
+    "type": "Android",
+    "model": "PC",
+    "serial_number": "",
+    "locale": "en_US",
+}
+# Registration rate-limit pacing, handled the way opencode2api
+# internal/warp/registrar.go handles it: a default pause when Retry-After is
+# missing, a hard clamp so a hostile header cannot freeze the relay, and a
+# bounded number of retries.
+WARP_RATE_LIMIT_PAUSE = 12.0
+WARP_RATE_LIMIT_MAX = 300.0
+WARP_REGISTRATION_ATTEMPTS = 3
+# Exit verification: Cloudflare's trace endpoint reports warp=on / warp=plus
+# when the request really leaves through WARP.
+WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": "127.0.0.1:8947",
     "target": "https://mcp.exa.ai",
@@ -169,6 +261,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "exa_api_key": None,
     "force_ip_family": "ipv4",
     "auto_failover": True,
+    "warp_enabled": False,
+    "warp_helper": "wireproxy",
+    "warp_socks5": "socks5://127.0.0.1:25344",
+    "warp_spawn": True,
+    "warp_state_file": "exa-warp.account.json",
+    "warp_config_file": "exa-warp.conf",
+    "warp_verify_url": WARP_TRACE_URL,
+    "warp_startup_timeout": 60.0,
     "probe": False,
     "probe_count": DEFAULT_PROBE_COUNT,
     "probe_delay_seconds": 1.0,
@@ -310,6 +410,12 @@ TUI_HELP: dict[str, list[str]] = {
         "               fingerprint of python-httpx, and an IP block stays an IP block.",
         "  foxyproxy    Routes are rebuilt live from the FoxyProxy JSON files listed",
         "               in foxyproxy_paths; [X] toggles them without a restart.",
+        "  warp         Routes upstream traffic through a Cloudflare WARP egress:",
+        "               the relay registers a WARP device, writes a WireGuard",
+        "               profile and drives a local userspace WireGuard-to-SOCKS5",
+        "               helper (wireproxy by default). This is what",
+        "               jasonxu114514/opencode2api does to survive Cloudflare -",
+        "               header mimicry alone cannot fix an egress-IP block.",
         "  user_agents  Every request takes the next User-Agent from the config list",
         "               (round-robin) instead of one fixed OpenCode v2 User-Agent.",
         "  force_ip_family  Bind upstream sockets to a family: keyless access is",
@@ -338,6 +444,12 @@ TUI_HELP: dict[str, list[str]] = {
         "               отпечаток python-httpx, а блок по IP не лечится заголовками.",
         "  foxyproxy    Маршруты перестраиваются на лету из JSON-файлов FoxyProxy,",
         "               указанных в foxyproxy_paths; [X] переключает их без перезапуска.",
+        "  warp         Направляет трафик через WARP-выход Cloudflare: релей",
+        "               регистрирует WARP-устройство, пишет WireGuard-профиль и",
+        "               запускает локального userspace-помощника WireGuard→SOCKS5",
+        "               (по умолчанию wireproxy). Именно так работает",
+        "               jasonxu114514/opencode2api против Cloudflare - одной",
+        "               мимикрией заголовков блок по IP не вылечить.",
         "  user_agents  Каждый запрос берёт следующий User-Agent из списка в конфиге",
         "               (по кругу) вместо одного фиксированного User-Agent OpenCode v2.",
         "  force_ip_family  Привязка сокетов к семейству: keyless-доступ по документации",
@@ -622,7 +734,7 @@ class ExaMcpRelay:
         transport = httpx.AsyncHTTPTransport(
             proxy=route.proxy,
             verify=not bool(self.config["insecure_tls"]),
-            local_address=self._local_address,
+            local_address=self._bind_address_for(route),
             trust_env=False,
             retries=0,
         )
@@ -633,6 +745,27 @@ class ExaMcpRelay:
         )
         self._clients[key] = client
         return client
+
+    def _bind_address_for(self, route: Route) -> Optional[str]:
+        """Local bind address for one route, honoring loopback proxies.
+
+        force_ip_family pins upstream sockets to the machine's LAN address so
+        keyless traffic leaves through a direct IPv4 path. That pin must not
+        apply to a loopback proxy host (the default WARP SOCKS5 endpoint
+        127.0.0.1:25344 is one): a socket bound to the LAN address cannot
+        reach the loopback interface, so binding is skipped there while
+        direct routes and non-loopback proxies keep the pin.
+        """
+        if self._local_address is None or route.proxy is None:
+            return self._local_address
+        try:
+            host = urlparse(route.proxy).hostname or ""
+        except ValueError:
+            return self._local_address
+        host = host.strip("[]")
+        if host in {"localhost", "::1"} or host.startswith("127."):
+            return None
+        return self._local_address
 
     def _request_has_auth(self, client_headers: list[tuple[str, str]]) -> bool:
         """True when the upstream request will carry credentials."""
@@ -1281,6 +1414,30 @@ def validate_config(config: dict[str, Any]) -> None:
             "force_ip_family must be one of: " + ", ".join(FORCE_IP_FAMILY_CHOICES)
         )
 
+    if not isinstance(config["warp_enabled"], bool):
+        raise ConfigError("warp_enabled must be a boolean")
+    if not isinstance(config["warp_spawn"], bool):
+        raise ConfigError("warp_spawn must be a boolean")
+    for key in (
+        "warp_helper",
+        "warp_socks5",
+        "warp_state_file",
+        "warp_config_file",
+        "warp_verify_url",
+    ):
+        if not isinstance(config[key], str) or not config[key].strip():
+            raise ConfigError(f"{key} must be a nonempty string")
+    if not str(config["warp_socks5"]).lower().startswith(
+        ("socks5://", "socks5h://")
+    ):
+        raise ConfigError("warp_socks5 must be a socks5:// or socks5h:// URL")
+    if (
+        not isinstance(config["warp_startup_timeout"], (int, float))
+        or isinstance(config["warp_startup_timeout"], bool)
+        or not 5 <= float(config["warp_startup_timeout"]) <= 600
+    ):
+        raise ConfigError("warp_startup_timeout must be a number from 5 to 600")
+
     if (
         not isinstance(config["probe_count"], int)
         or isinstance(config["probe_count"], bool)
@@ -1384,7 +1541,9 @@ def parse_foxyproxy_file(path: Path, logger: RelayLogger) -> list[str]:
 
 
 def collect_routes(
-    config: dict[str, Any], logger: RelayLogger
+    config: dict[str, Any],
+    logger: RelayLogger,
+    warp_manager: Optional[WarpManager] = None,
 ) -> list[Route]:
     routes: list[Route] = []
     if config["use_native_ip"]:
@@ -1400,6 +1559,31 @@ def collect_routes(
 
     for proxy_url in dict.fromkeys(proxy_urls):
         routes.append(Route(label=redact_proxy_url(proxy_url), proxy=proxy_url))
+
+    # Check SOCKS5 support before any WARP helper is started, so a missing
+    # socksio package fails fast with a clear message instead of after the
+    # egress has been brought up for nothing.
+    warp_will_be_socks5 = bool(config["warp_enabled"]) and str(
+        config["warp_socks5"]
+    ).lower().startswith(("socks5://", "socks5h://"))
+    if warp_will_be_socks5 or any(
+        route.proxy and route.proxy.startswith("socks5://") for route in routes
+    ):
+        if importlib.util.find_spec("socksio") is None:
+            raise ConfigError(
+                "SOCKS5 proxies require the socksio package. "
+                'Install it with: python -m pip install "httpx[socks]"'
+            )
+
+    if config["warp_enabled"]:
+        # Bring the WARP egress up (register, profile, helper) and verify its
+        # exit before it joins the pool; failures raise WarpError and fail
+        # closed, because a warp=off route defeats the purpose of the mode.
+        if warp_manager is None:
+            warp_manager = WarpManager(config, logger)
+        socks5_url = warp_manager.ensure_ready()
+        routes.append(Route(label="warp", proxy=socks5_url))
+        logger.info("WARP route active: %s", socks5_url)
 
     if not routes:
         raise ConfigError(
@@ -1420,6 +1604,400 @@ def redact_proxy_url(proxy_url: str) -> str:
         return proxy_url
     host_part = remainder.rsplit("@", 1)[-1]
     return f"{scheme}://***@{host_part}"
+
+
+# ---------------------------------------------------------------------------
+# Cloudflare WARP egress: registration, WireGuard profile, helper runtime.
+# ---------------------------------------------------------------------------
+
+
+class WarpError(Exception):
+    """Raised when the WARP egress cannot be established."""
+
+
+def _x25519_clamp(private_key: bytes) -> bytes:
+    """Clamp a Curve25519 private key per the X25519 specification."""
+    clamped = bytearray(private_key)
+    clamped[0] &= 248
+    clamped[31] &= 127
+    clamped[31] |= 64
+    return bytes(clamped)
+
+
+def _x25519(private_key: bytes, u_coordinate: bytes) -> bytes:
+    """RFC 7748 X25519 scalar multiplication (Montgomery ladder).
+
+    Pure Python so the one-time WARP registration needs no crypto dependency;
+    the ladder is the standard RFC 7748 reference construction, the same shape
+    the dependency-free wgcf-style profile generators use.
+    """
+    prime = 2**255 - 19
+    a24 = 121665
+    scalar = int.from_bytes(_x25519_clamp(private_key), "little")
+    x_1 = int.from_bytes(u_coordinate, "little")
+    x_2, z_2, x_3, z_3 = 1, 0, x_1, 1
+    swap = 0
+    for bit in range(254, -1, -1):
+        bit_value = (scalar >> bit) & 1
+        swap ^= bit_value
+        if swap:
+            x_2, x_3 = x_3, x_2
+            z_2, z_3 = z_3, z_2
+        swap = bit_value
+        a = (x_2 + z_2) % prime
+        aa = (a * a) % prime
+        b = (x_2 - z_2) % prime
+        bb = (b * b) % prime
+        e = (aa - bb) % prime
+        c = (x_3 + z_3) % prime
+        d = (x_3 - z_3) % prime
+        da = (d * a) % prime
+        cb = (c * b) % prime
+        x_3 = (da + cb) % prime
+        x_3 = (x_3 * x_3) % prime
+        z_3 = (x_1 * ((da - cb) % prime)) % prime
+        z_3 = (z_3 * z_3) % prime
+        x_2 = (aa * bb) % prime
+        z_2 = (e * ((aa + a24 * e) % prime)) % prime
+    if swap:
+        x_2, x_3 = x_3, x_2
+        z_2, z_3 = z_3, z_2
+    return ((x_2 * pow(z_2, prime - 2, prime)) % prime).to_bytes(32, "little")
+
+
+def generate_warp_keypair() -> tuple[bytes, bytes]:
+    """Return (private_key, public_key) raw bytes for a WARP registration."""
+    private_key = secrets.token_bytes(32)
+    public_key = _x25519(private_key, (9).to_bytes(32, "little"))
+    return private_key, public_key
+
+
+def _warp_api_request(
+    method: str,
+    endpoint: str,
+    payload: Optional[dict[str, Any]] = None,
+    token: Optional[str] = None,
+    timeout: float = 30.0,
+) -> httpx.Response:
+    """One call to Cloudflare's WARP client API (registration and reads)."""
+    headers = dict(WARP_API_HEADERS)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return httpx.request(
+        method,
+        WARP_API_BASE + endpoint,
+        json=payload,
+        headers=headers,
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _warp_retry_after(header_value: Optional[str]) -> float:
+    """Pause Cloudflare's registration rate limit asks for, clamped."""
+    try:
+        wait = float(header_value) if header_value is not None else 0.0
+    except ValueError:
+        return WARP_RATE_LIMIT_PAUSE
+    return max(WARP_RATE_LIMIT_PAUSE, min(wait, WARP_RATE_LIMIT_MAX))
+
+
+def register_warp_account(state_path: Path, logger: RelayLogger) -> dict[str, Any]:
+    """Register a WARP device (or reuse a saved one) and return its details.
+
+    The saved JSON keeps the device id, token and the WireGuard material, so
+    restarting the relay never burns a second registration: Cloudflare rate
+    limits device creation with 429 + Retry-After, handled here the same way
+    opencode2api internal/warp/registrar.go handles it. Delete the state file
+    to force a fresh registration.
+    """
+    if state_path.exists():
+        try:
+            account = json.loads(state_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            raise WarpError(
+                f"cannot read WARP state file {state_path}: {exc}"
+            ) from exc
+        required = (
+            "id",
+            "token",
+            "private_key",
+            "address_v4",
+            "peer_public_key",
+            "endpoint",
+        )
+        if isinstance(account, dict) and all(account.get(key) for key in required):
+            logger.info("Reusing WARP device %s from %s", account["id"], state_path)
+            return account
+        logger.warning(
+            "WARP state file %s is incomplete; registering a new device", state_path
+        )
+
+    last_error: Optional[str] = None
+    for attempt in range(1, WARP_REGISTRATION_ATTEMPTS + 1):
+        private_key, public_key = generate_warp_keypair()
+        body = dict(WARP_REGISTRATION_BODY)
+        body["key"] = base64.b64encode(public_key).decode("ascii")
+        try:
+            response = _warp_api_request("POST", "/reg", body)
+        except httpx.HTTPError as exc:
+            last_error = f"transport error: {exc.__class__.__name__}: {exc}"
+            logger.warning(
+                "WARP registration attempt %d failed: %s", attempt, last_error
+            )
+            continue
+        if response.status_code == 429:
+            pause = _warp_retry_after(response.headers.get("Retry-After"))
+            logger.warning(
+                "WARP registration rate-limited; pausing %.0fs (attempt %d/%d)",
+                pause,
+                attempt,
+                WARP_REGISTRATION_ATTEMPTS,
+            )
+            time.sleep(pause)
+            last_error = "rate limited (429)"
+            continue
+        if response.status_code not in (200, 201):
+            last_error = f"HTTP {response.status_code}: {response.text[:200]}"
+            logger.warning(
+                "WARP registration attempt %d failed: %s", attempt, last_error
+            )
+            continue
+        created = response.json()
+        device_id = str(created.get("id", ""))
+        token = str(created.get("token", ""))
+        if not device_id or not token:
+            raise WarpError("WARP registration response omitted id or token")
+
+        detail = _warp_api_request("GET", f"/reg/{device_id}", token=token)
+        if detail.status_code != 200:
+            raise WarpError(
+                f"cannot fetch WARP device config: HTTP {detail.status_code}"
+            )
+        device = detail.json()
+        try:
+            interface = device["config"]["interface"]
+            peer = device["config"]["peers"][0]
+            account = {
+                "id": device_id,
+                "token": token,
+                "license": str(created.get("account", {}).get("license", "")),
+                "private_key": base64.b64encode(private_key).decode("ascii"),
+                "address_v4": interface["addresses"]["v4"],
+                "address_v6": interface["addresses"].get("v6", ""),
+                "peer_public_key": peer["public_key"],
+                "endpoint": peer["endpoint"]["host"],
+            }
+        except (KeyError, IndexError, TypeError) as exc:
+            raise WarpError(f"unexpected WARP device config shape: {exc}") from exc
+
+        # Enable WARP for the device, the same PATCH opencode2api sends.
+        enabled = _warp_api_request(
+            "PATCH", f"/reg/{device_id}", {"warp_enabled": True}, token=token
+        )
+        if enabled.status_code not in (200, 204):
+            logger.warning(
+                "WARP device %s created but enabling WARP answered HTTP %d; "
+                "the account may stay without an active WARP subscription",
+                device_id,
+                enabled.status_code,
+            )
+
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(account, indent=2) + "\n", encoding="utf-8"
+            )
+            try:
+                os.chmod(state_path, 0o600)
+            except OSError:
+                pass
+        except OSError as exc:
+            raise WarpError(
+                f"cannot write WARP state file {state_path}: {exc}"
+            ) from exc
+        logger.info("Registered WARP device %s (state: %s)", device_id, state_path)
+        return account
+
+    raise WarpError(
+        f"WARP registration failed after {WARP_REGISTRATION_ATTEMPTS} attempt(s): "
+        f"{last_error}"
+    )
+
+
+def write_warp_config(account: dict[str, Any], config_path: Path) -> None:
+    """Write a wgcf-style WireGuard profile for the WARP device.
+
+    The profile is consumable by wg-quick, wireproxy, warp2s5 and every other
+    WireGuard runtime, and carries the MTU 1280 WARP profiles are known to
+    need.
+    """
+    address = f"{account['address_v4']}/32"
+    if account.get("address_v6"):
+        address += f", {account['address_v6']}/128"
+    profile = (
+        "[Interface]\n"
+        f"PrivateKey = {account['private_key']}\n"
+        f"Address = {address}\n"
+        "DNS = 1.1.1.1, 1.0.0.1\n"
+        "MTU = 1280\n"
+        "\n"
+        "[Peer]\n"
+        f"PublicKey = {account['peer_public_key']}\n"
+        "AllowedIPs = 0.0.0.0/0, ::/0\n"
+        f"Endpoint = {account['endpoint']}\n"
+        "PersistentKeepalive = 25\n"
+    )
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(profile, encoding="utf-8")
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        raise WarpError(
+            f"cannot write WARP WireGuard config {config_path}: {exc}"
+        ) from exc
+
+
+def verify_warp_exit(
+    socks5_url: str, verify_url: str, timeout: float
+) -> tuple[bool, str]:
+    """GET Cloudflare's trace endpoint through the WARP SOCKS5 exit.
+
+    Returns (ok, description); ok is True only when the trace reports
+    warp=on or warp=plus, which proves the request really left through WARP.
+    """
+    try:
+        with httpx.Client(
+            proxy=socks5_url, timeout=timeout, trust_env=False
+        ) as client:
+            response = client.get(verify_url, follow_redirects=False)
+    except httpx.HTTPError as exc:
+        return False, f"trace transport error: {exc.__class__.__name__}: {exc}"
+    if response.status_code != 200:
+        return False, f"trace answered HTTP {response.status_code}"
+    fields: dict[str, str] = {}
+    for line in response.text.splitlines():
+        key, _, value = line.partition("=")
+        if value:
+            fields[key.strip()] = value.strip()
+    warp_state = fields.get("warp", "off")
+    if warp_state not in ("on", "plus"):
+        return False, f"trace reports warp={warp_state} (tunnel is not up)"
+    return True, f"warp={warp_state} egress {fields.get('ip', '?')}"
+
+
+class WarpManager:
+    """Owns the WARP egress lifecycle: account, profile, helper, verification.
+
+    Mirrors the jobs opencode2api keeps in internal/warp (device registration,
+    exit verification, an exit pool) reduced to the single exit this relay
+    needs: register once, write a WireGuard profile, keep a userspace
+    WireGuard-to-SOCKS5 helper running, and verify its exit before the route
+    is trusted.
+    """
+
+    def __init__(self, config: dict[str, Any], logger: RelayLogger) -> None:
+        self.config = config
+        self.logger = logger
+        self._process: Optional[subprocess.Popen] = None
+
+    @property
+    def socks5_url(self) -> str:
+        return str(self.config["warp_socks5"]).strip()
+
+    def ensure_ready(self) -> str:
+        """Bring the WARP egress up and return its SOCKS5 proxy URL.
+
+        Fails closed: a WARP route that cannot prove warp=on is worse than no
+        route, because the whole point of the mode is a Cloudflare-clean
+        egress.
+        """
+        socks5_url = self.socks5_url
+        if self._process is None and bool(self.config["warp_spawn"]):
+            self._start_helper()
+        timeout = float(self.config["warp_startup_timeout"])
+        deadline = time.monotonic() + timeout
+        while True:
+            ok, description = verify_warp_exit(
+                socks5_url, str(self.config["warp_verify_url"]), timeout=15.0
+            )
+            if ok:
+                self.logger.info(
+                    "WARP exit verified: %s via %s", description, socks5_url
+                )
+                return socks5_url
+            if not bool(self.config["warp_spawn"]):
+                raise WarpError(
+                    f"WARP exit {socks5_url} is not usable: {description}"
+                )
+            if self._process is not None and self._process.poll() is not None:
+                raise WarpError(
+                    f"WARP helper exited with code {self._process.returncode}; "
+                    f"check {self.config['warp_config_file']} and whether your "
+                    "network allows outbound UDP to Cloudflare (port 2408)"
+                )
+            if time.monotonic() >= deadline:
+                raise WarpError(
+                    f"WARP exit {socks5_url} did not come up within "
+                    f"{timeout:.0f}s: {description}"
+                )
+            time.sleep(1.0)
+
+    def _start_helper(self) -> None:
+        account = register_warp_account(
+            Path(str(self.config["warp_state_file"])).expanduser(), self.logger
+        )
+        config_path = Path(str(self.config["warp_config_file"])).expanduser()
+        write_warp_config(account, config_path)
+        helper = str(self.config["warp_helper"]).strip()
+        if os.sep not in helper and "/" not in helper:
+            resolved = shutil.which(helper)
+            if resolved is None:
+                raise WarpError(
+                    f"WARP helper '{helper}' was not found on PATH. Install a "
+                    "userspace WireGuard-to-SOCKS5 runtime (wireproxy: "
+                    "https://github.com/windtf/wireproxy) or set warp_helper to "
+                    "its binary path; alternatively run any WARP SOCKS5 runtime "
+                    "yourself and set warp_spawn=false with warp_socks5 "
+                    "pointing at its endpoint."
+                )
+            helper = resolved
+        elif not (os.path.isfile(helper) and os.access(helper, os.X_OK)):
+            raise WarpError(f"WARP helper '{helper}' is not an executable file")
+        self.logger.info("Starting WARP helper: %s -c %s", helper, config_path)
+        try:
+            self._process = subprocess.Popen(
+                [helper, "-c", str(config_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise WarpError(
+                f"cannot start WARP helper '{helper}': {exc}"
+            ) from exc
+
+    def close(self) -> None:
+        """Stop the helper process, if the relay spawned one."""
+        process = self._process
+        self._process = None
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.logger.info("WARP helper stopped")
 
 
 # Word pool for randomized probe queries; dev-flavored terms so the traffic
@@ -1705,6 +2283,16 @@ def apply_cli_overrides(
         config["exa_api_key"] = args.exa_api_key
     if args.force_ip_family is not None:
         config["force_ip_family"] = args.force_ip_family
+    if args.warp is not None:
+        config["warp_enabled"] = args.warp
+    if args.warp_helper is not None:
+        config["warp_helper"] = args.warp_helper
+    if args.warp_socks5 is not None:
+        config["warp_socks5"] = args.warp_socks5
+    if args.warp_register:
+        # Operation mode, not a stored setting: register the WARP device and
+        # write the WireGuard profile, then exit (handled in main()).
+        config["warp_register"] = True
     if args.probe:
         config["probe"] = True
     if args.probe_count is not None:
@@ -1806,6 +2394,36 @@ def build_argument_parser() -> argparse.ArgumentParser:
         choices=FORCE_IP_FAMILY_CHOICES,
         help="Bind upstream sockets to an address family; keyless access "
         "requires IPv4, so the default is ipv4",
+    )
+    parser.add_argument(
+        "--warp",
+        dest="warp",
+        action="store_true",
+        help="Route upstream traffic through a Cloudflare WARP egress (the "
+        "opencode2api approach): register a WARP device, write a WireGuard "
+        "profile and drive a local userspace WireGuard-to-SOCKS5 helper",
+    )
+    parser.add_argument(
+        "--no-warp",
+        dest="warp",
+        action="store_false",
+        help="Disable the WARP egress route",
+    )
+    parser.set_defaults(warp=None)
+    parser.add_argument(
+        "--warp-helper",
+        help="WARP helper binary (default: wireproxy resolved from PATH)",
+    )
+    parser.add_argument(
+        "--warp-socks5",
+        help="SOCKS5 endpoint of the WARP helper "
+        "(default socks5://127.0.0.1:25344)",
+    )
+    parser.add_argument(
+        "--warp-register",
+        action="store_true",
+        help="Register the WARP device and write the WireGuard profile, "
+        "then exit",
     )
     parser.add_argument(
         "--probe",
@@ -1934,12 +2552,16 @@ class PanelTui:
         logger: RelayLogger,
         server: RelayHTTPServer,
         server_thread: threading.Thread,
+        warp_manager: Optional[WarpManager] = None,
     ) -> None:
         self.relay = relay
         self.config = config
         self.logger = logger
         self.server = server
         self.server_thread = server_thread
+        # Kept so a foxyproxy toggle rebuilds the routes with the same live
+        # WARP egress instead of starting a second helper.
+        self.warp_manager = warp_manager
         self.lang = "en"
         self.help_visible = False
         self.panel_height = 0
@@ -2012,6 +2634,7 @@ class PanelTui:
             on, off = self._label("on"), self._label("off")
             fingerprint = on if self.config["opencode_fingerprint"] else off
             cloudflare = on if self.config["cloudflare_fingerprint"] else off
+            warp = on if self.config["warp_enabled"] else off
             verbose = on if self.config["verbose"] else off
             api_key = on if self.config.get("exa_api_key") else off
             foxyproxy = (
@@ -2040,7 +2663,7 @@ class PanelTui:
                 f"🛣 routes: {routes_text}",
                 (
                     f"🕵 fingerprint: {fingerprint}   ☁ cloudflare: {cloudflare}   "
-                    f"🦊 foxyproxy: {foxyproxy}   🔑 key: {api_key}   "
+                    f"🛡 warp: {warp}   🦊 foxyproxy: {foxyproxy}   🔑 key: {api_key}   "
                     f"🔎 verbose: {verbose}   🌐 lang: {self.lang}"
                 ),
                 f"📊 PROBE: {probe_text}",
@@ -2110,7 +2733,7 @@ class PanelTui:
             trial = dict(self.config)
             trial["foxyproxy_enabled"] = new_value
         try:
-            routes = collect_routes(trial, self.logger)
+            routes = collect_routes(trial, self.logger, self.warp_manager)
         except ConfigError as exc:
             self.logger.error("foxyproxy toggle failed: %s", exc)
             return
@@ -2246,11 +2869,36 @@ def main() -> int:
     logger = RelayLogger(verbose=bool(config["verbose"]))
     logger.info("Configuration: %s", config_path)
 
+    if config.get("warp_register"):
+        # One-shot mode: register the WARP device and write the WireGuard
+        # profile, then exit without spawning the helper.
+        try:
+            account = register_warp_account(
+                Path(str(config["warp_state_file"])).expanduser(), logger
+            )
+            write_warp_config(
+                account, Path(str(config["warp_config_file"])).expanduser()
+            )
+        except WarpError as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            return 2
+        logger.info(
+            "WARP device %s ready, profile written: %s",
+            account["id"],
+            config["warp_config_file"],
+        )
+        return 0
+
+    warp_manager: Optional[WarpManager] = None
+    if config["warp_enabled"]:
+        warp_manager = WarpManager(config, logger)
     try:
-        routes = collect_routes(config, logger)
+        routes = collect_routes(config, logger, warp_manager)
         relay = ExaMcpRelay(config, routes, logger)
-    except ConfigError as exc:
+    except (ConfigError, WarpError) as exc:
         print("error: %s" % exc, file=sys.stderr)
+        if warp_manager is not None:
+            warp_manager.close()
         return 2
 
     if config["probe"]:
@@ -2259,6 +2907,8 @@ def main() -> int:
             return run_probes(relay, config, logger)
         finally:
             relay.close()
+            if warp_manager is not None:
+                warp_manager.close()
 
     host, port = parse_listen(str(config["listen"]))
     try:
@@ -2266,6 +2916,8 @@ def main() -> int:
     except OSError as exc:
         print("error: cannot listen on %s: %s" % (config["listen"], exc), file=sys.stderr)
         relay.close()
+        if warp_manager is not None:
+            warp_manager.close()
         return 2
     server.relay = relay
     server.logger = logger
@@ -2286,7 +2938,9 @@ def main() -> int:
             # The panel is drawn once here; everything after that (startup
             # logs, requests, probes) is written above it and the panel is
             # repainted in place.
-            tui = PanelTui(relay, config, logger, server, server_thread)
+            tui = PanelTui(
+                relay, config, logger, server, server_thread, warp_manager
+            )
             logger.info(
                 "Listening on %s, relaying to %s", config["listen"], config["target"]
             )
@@ -2306,6 +2960,8 @@ def main() -> int:
         server.shutdown()
         server.server_close()
         relay.close()
+        if warp_manager is not None:
+            warp_manager.close()
     return 0
 
 
