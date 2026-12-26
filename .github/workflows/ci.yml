@@ -57,7 +57,7 @@ env:
   APP_NAME: exa-search-limits-bypass
   SCRIPT: exa-search-limits-bypass.py
   PYTHON_VERSION: "3.15.1"
-  NUITKA_VERSION: "4.4.4"
+  NUITKA_VERSION: "4.3.1"
   ORDERED_SET_VERSION: "4.1.0"
   ZSTANDARD_VERSION: "0.26.0"
   FILE_VERSION: "1.7.4.0"
