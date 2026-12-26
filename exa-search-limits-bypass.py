@@ -1,6 +1,28 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.6.2, this revision:
+  * [C] no longer freezes the whole panel while the WARP egress is being
+    brought up.  _toggle_cloudflare ran collect_routes (WarpManager
+    .ensure_ready: tunnel handshakes plus verify_warp_exit polling) on the
+    key-reader thread, so on a network that filters outbound UDP to
+    Cloudflare every hotkey ([F] [X] [V] [P] [S] [L] [H] and even [Q]) was
+    dead for the whole warp_startup_timeout (60s default) plus the
+    handshake give-up window - exactly the reported "handshake gave up
+    after 12 attempt(s)" followed by a panel that ignored every key.  The
+    toggle now runs on a daemon worker thread, the same way [P] runs the
+    probe: the key loop keeps reading keys immediately, a second [C] while
+    the bring-up is still running is ignored with a warning instead of
+    stacking another blocking call, and the panel shows "cloudflare: /
+    warp: starting..." until the bring-up succeeds or fails.  The fail-
+    closed behavior is unchanged: config and routes are only swapped in
+    after the WARP exit has proven warp=on; on failure the old routes stay
+    active and the old panel state is kept.
+  * The tunnel itself still needs outbound UDP to Cloudflare (WireGuard
+    ports 2408, 500, 1701, 4500 plus the alternates already raced); a
+    network that blocks all of them keeps the handshake from ever
+    completing, and the relay reports that instead of hanging the UI.
+
 v1.6.1, this revision:
   * [C] (cloudflare+warp) actually turns the pair on now.  Three lifecycle
     defects kept it off and produced the reported
@@ -224,7 +246,7 @@ try:
 except ModuleNotFoundError:  # checked where the built-in tunnel is started
     CRYPTOGRAPHY_AVAILABLE = False
 
-RELAY_VERSION = "1.6.1"
+RELAY_VERSION = "1.6.2"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -436,6 +458,7 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "stopped": "⛔ stopped",
         "on": "on",
         "off": "off",
+        "starting": "starting...",
         "probe_idle": "idle (press P to start)",
         "probe_running": (
             "running {done}/{total} · limited {limited} · blocked {blocked} · "
@@ -461,6 +484,7 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "stopped": "⛔ остановлен",
         "on": "вкл",
         "off": "выкл",
+        "starting": "запуск...",
         "probe_idle": "простаивает (нажмите P для запуска)",
         "probe_running": (
             "идёт {done}/{total} · лимит {limited} · блок {blocked} · "
@@ -4509,6 +4533,17 @@ class PanelTui:
         }
         self._probe_stop = threading.Event()
         self._probe_thread: Optional[threading.Thread] = None
+        # [C] bring-up state: the WARP egress (registration, tunnel
+        # handshakes, exit verification) can block for the whole
+        # warp_startup_timeout, so the toggle runs on its own daemon
+        # thread; _warp_busy keeps a second [C] from stacking another
+        # bring-up on top and the panel shows "starting..." meanwhile.
+        self._warp_busy = False
+        self._warp_new_value: Optional[bool] = None
+        self._warp_thread: Optional[threading.Thread] = None
+        # Set when the panel loop exits, so a toggle still in flight does
+        # not touch the relay after main() has closed it.
+        self._tui_closed = False
         enable_windows_vt()
         logger.attach_tui(self)
 
@@ -4562,8 +4597,15 @@ class PanelTui:
 
             on, off = self._label("on"), self._label("off")
             fingerprint = on if self.config["opencode_fingerprint"] else off
-            cloudflare = on if self.config["cloudflare_fingerprint"] else off
-            warp = on if self.config["warp_enabled"] else off
+            if self._warp_busy and self._warp_new_value:
+                # The bring-up worker has not swapped the routes yet; show
+                # the pending state instead of the still-off config values.
+                starting = self._label("starting")
+                cloudflare = starting
+                warp = starting
+            else:
+                cloudflare = on if self.config["cloudflare_fingerprint"] else off
+                warp = on if self.config["warp_enabled"] else off
             verbose = on if self.config["verbose"] else off
             api_key = on if self.config.get("exa_api_key") else off
             foxyproxy = (
@@ -4647,30 +4689,70 @@ class PanelTui:
         )
 
     def _toggle_cloudflare(self) -> None:
+        # collect_routes -> WarpManager.ensure_ready blocks until the WARP
+        # exit is verified (tunnel handshakes, trace polling) or the whole
+        # warp_startup_timeout elapses.  Running that on the key-reader
+        # thread froze every hotkey for the entire window (the reported
+        # "handshake gave up after 12 attempt(s)" followed by a dead
+        # panel), so the bring-up now runs on a daemon worker thread, the
+        # same way [P] runs the probe; the key loop keeps answering keys.
         with self._lock:
+            if self._warp_busy:
+                self.logger.warning(
+                    "cloudflare+warp toggle is still in progress; "
+                    "press C again after it finishes"
+                )
+                return
             new_value = not bool(self.config["cloudflare_fingerprint"])
-            trial = dict(self.config)
-            trial["cloudflare_fingerprint"] = new_value
-            trial["warp_enabled"] = new_value
-            if new_value:
-                # The two fingerprints are mutually exclusive header sets.
-                trial["opencode_fingerprint"] = False
-        try:
-            routes = collect_routes(trial, self.logger, self.warp_manager)
-        except (ConfigError, WarpError) as exc:
-            self.logger.error("cloudflare+warp toggle failed: %s", exc)
-            return
-        with self._lock:
-            self.config["cloudflare_fingerprint"] = new_value
-            self.config["warp_enabled"] = new_value
-            if new_value:
-                self.config["opencode_fingerprint"] = False
-        self.relay.set_routes(routes)
-        self.logger.info(
-            "cloudflare+warp -> %s, %d route(s) active",
-            "on" if new_value else "off",
-            len(routes),
+            self._warp_busy = True
+            self._warp_new_value = new_value
+            self._dirty = True  # repaint the panel with the pending state
+        self._warp_thread = threading.Thread(
+            target=self._cloudflare_worker, name="exa-warp-toggle", daemon=True
         )
+        self._warp_thread.start()
+
+    def _cloudflare_worker(self) -> None:
+        new_value = bool(self._warp_new_value)
+        try:
+            with self._lock:
+                trial = dict(self.config)
+                trial["cloudflare_fingerprint"] = new_value
+                trial["warp_enabled"] = new_value
+                if new_value:
+                    # The two fingerprints are mutually exclusive header sets.
+                    trial["opencode_fingerprint"] = False
+            try:
+                routes = collect_routes(trial, self.logger, self.warp_manager)
+            except (ConfigError, WarpError) as exc:
+                self.logger.error("cloudflare+warp toggle failed: %s", exc)
+                return
+            with self._lock:
+                if self._tui_closed:
+                    # The panel loop has exited and main() is shutting the
+                    # relay down; do not swap routes into a closed relay.
+                    return
+                self.config["cloudflare_fingerprint"] = new_value
+                self.config["warp_enabled"] = new_value
+                if new_value:
+                    self.config["opencode_fingerprint"] = False
+            self.relay.set_routes(routes)
+            self.logger.info(
+                "cloudflare+warp -> %s, %d route(s) active",
+                "on" if new_value else "off",
+                len(routes),
+            )
+        except Exception as exc:  # never kill the worker from the TUI
+            self.logger.error(
+                "cloudflare+warp toggle crashed: %s: %s",
+                exc.__class__.__name__,
+                exc,
+            )
+        finally:
+            with self._lock:
+                self._warp_busy = False
+                self._warp_new_value = None
+                self._dirty = True  # repaint the final state
 
     def _toggle_foxyproxy(self) -> None:
         with self._lock:
@@ -4797,6 +4879,14 @@ class PanelTui:
             reader.close()
             # Signal a running probe without logging "not running" noise.
             self._probe_stop.set()
+            with self._lock:
+                self._tui_closed = True
+                warp_busy = self._warp_busy
+            if warp_busy:
+                self.logger.info(
+                    "cloudflare+warp toggle still in progress; it will be "
+                    "abandoned during shutdown"
+                )
             self.logger.info("relay stopped by user")
 
 
