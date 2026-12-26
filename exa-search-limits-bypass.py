@@ -1,6 +1,36 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.6.1, this revision:
+  * [C] (cloudflare+warp) actually turns the pair on now.  Three lifecycle
+    defects kept it off and produced the reported
+    "OSError: [Errno 10048] error while attempting to bind on address
+    ('127.0.0.1', 25344)" loop:
+      - main() only created the WarpManager when warp_enabled was already
+        on at startup, so with the default config every [C] keypress built
+        a throwaway manager inside collect_routes, started a new BuiltinWarpProxy
+        and, on failure, dropped it without stopping it.  The first press's
+        SOCKS5 listener kept 127.0.0.1:25344 bound forever, and every later
+        press crashed a fresh tunnel on that bound port (WinError 10048),
+        re-registered/re-read the account and re-logged "Reusing WARP
+        device" each time.  One manager now lives for the whole process
+        (also created as a fallback in the panel), so presses share the
+        live egress instead of leaking one per keypress.
+      - _start_builtin early-returned on an existing proxy even when that
+        proxy had errored or its thread had died; it now stops the dead
+        proxy and starts a fresh tunnel, so retrying [C] after a failure
+        really retries.
+      - BuiltinWarpProxy._run left half-started components (the WireGuard
+        UDP socket, timer tasks) running when the bootstrap failed mid-way,
+        e.g. on the SOCKS5 bind; they are shut down on the failure path now.
+  * The built-in tunnel races the full set of UDP ports the WARP WireGuard
+    endpoints are known to listen on (2408, 500, 1701, 4500 plus the
+    854-894 alternates, the same list warp2s5/warp-plus use), ordered
+    port-major the way warp2s5 orders its candidates.  A network that
+    filters the classic 2408 often still passes one of the alternates,
+    which is exactly the "WARP handshake gave up after 12 attempt(s)"
+    case.
+
 v1.6, this revision:
   * The WARP egress no longer needs an external helper.  The relay ships a
     built-in userspace tunnel adapted from mpmp666/warp2s5: a pure-Python
@@ -194,7 +224,7 @@ try:
 except ModuleNotFoundError:  # checked where the built-in tunnel is started
     CRYPTOGRAPHY_AVAILABLE = False
 
-RELAY_VERSION = "1.6"
+RELAY_VERSION = "1.6.1"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -283,9 +313,15 @@ WARP_REGISTRATION_ATTEMPTS = 3
 # Exit verification: Cloudflare's trace endpoint reports warp=on / warp=plus
 # when the request really leaves through WARP.
 WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
-# UDP ports the WARP endpoints are known to listen on besides 2408; the
-# built-in tunnel races them (the official client tries the same alternates).
-WARP_FALLBACK_PORTS = (2408, 500, 1701, 4500)
+# UDP ports the WARP WireGuard endpoints are known to listen on; the built-in
+# tunnel races all of them.  Beyond the official client's classic 2408/500/
+# 1701/4500 set this includes the 854-894 alternates - the same ENDPOINT_PORTS
+# list mpmp666/warp2s5 uses ("ports the WARP wireguard endpoints are known to
+# listen on", the same anycast ranges warp-plus scans), because a network that
+# filters the classic ports often still passes one of the alternates.
+WARP_FALLBACK_PORTS = (
+    2408, 500, 1701, 4500, 854, 859, 864, 878, 880, 890, 891, 894,
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": "127.0.0.1:8947",
@@ -3509,8 +3545,11 @@ def resolve_warp_endpoints(endpoint: str) -> list:
     if not addresses:
         addresses = [host]
     endpoints: list = []
-    for address in addresses[:2]:
-        for port in ports:
+    # Port-major order, the way warp2s5 orders its scan candidates: every
+    # resolved host on the first port, then every host on the next, so a
+    # filter that passes one port on any anycast address still answers.
+    for port in ports:
+        for address in addresses[:2]:
             endpoints.append((address, port))
     return endpoints
 
@@ -3604,6 +3643,22 @@ class BuiltinWarpProxy:
         )
         self._thread.start()
 
+    @staticmethod
+    async def _shutdown_components(
+        tunnel: Optional[WireGuardTunnel],
+        stack: Optional[WarpIPStack],
+        socks5: Optional[Socks5Server],
+    ) -> None:
+        for closer in (socks5, stack, tunnel):
+            if closer is None:
+                continue
+            try:
+                result = closer.stop()
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                pass
+
     def _run(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -3614,6 +3669,18 @@ class BuiltinWarpProxy:
         except Exception as exc:
             self.error = "%s: %s" % (exc.__class__.__name__, exc)
             self.log.error("built-in WARP tunnel failed: %s", self.error)
+            # The bootstrap may have failed half-way (for example on the
+            # SOCKS5 bind); close whatever already came up - the WireGuard
+            # UDP socket, the timer tasks - so nothing outlives the thread
+            # and a later retry can bind the same port again.
+            tunnel, stack, socks5 = self._tunnel, self._stack, self._socks5
+            self._tunnel = self._stack = self._socks5 = None
+            try:
+                loop.run_until_complete(
+                    self._shutdown_components(tunnel, stack, socks5)
+                )
+            except Exception:
+                pass
         finally:
             try:
                 loop.close()
@@ -3660,19 +3727,9 @@ class BuiltinWarpProxy:
         tunnel, stack, socks5 = self._tunnel, self._stack, self._socks5
         self._tunnel = self._stack = self._socks5 = None
         if loop is not None and loop.is_running():
-
-            async def _shutdown() -> None:
-                for closer in (socks5, stack, tunnel):
-                    if closer is None:
-                        continue
-                    try:
-                        result = closer.stop()
-                        if asyncio.iscoroutine(result):
-                            await result
-                    except Exception:
-                        pass
-
-            future = asyncio.run_coroutine_threadsafe(_shutdown(), loop)
+            future = asyncio.run_coroutine_threadsafe(
+                self._shutdown_components(tunnel, stack, socks5), loop
+            )
             try:
                 future.result(timeout=5.0)
             except Exception:
@@ -3772,7 +3829,15 @@ class WarpManager:
     def _start_builtin(self) -> None:
         """Bring up the pure-Python WARP tunnel (WireGuard + TCP + SOCKS5)."""
         if self._builtin is not None:
-            return
+            if self._builtin.error or not self._builtin.is_alive:
+                # A previous bring-up failed (its bootstrap raised or the
+                # thread died): stop it so its SOCKS5 port is released and
+                # this call actually starts a fresh tunnel instead of
+                # crashing on the still-bound address.
+                self._builtin.stop()
+                self._builtin = None
+            else:
+                return
         if not CRYPTOGRAPHY_AVAILABLE:
             raise WarpError(
                 "the built-in WARP tunnel needs the cryptography package "
@@ -4419,7 +4484,12 @@ class PanelTui:
         self.server = server
         self.server_thread = server_thread
         # Kept so a foxyproxy toggle rebuilds the routes with the same live
-        # WARP egress instead of starting a second helper.
+        # WARP egress instead of starting a second helper.  When main() had
+        # none to give (warp_enabled off at startup), the panel owns one for
+        # its whole lifetime: a throwaway manager per [C] keypress leaked a
+        # bound SOCKS5 listener on every failed bring-up.
+        if warp_manager is None:
+            warp_manager = WarpManager(config, logger)
         self.warp_manager = warp_manager
         self.lang = "en"
         self.help_visible = False
@@ -4764,9 +4834,13 @@ def main() -> int:
         )
         return 0
 
-    warp_manager: Optional[WarpManager] = None
-    if config["warp_enabled"]:
-        warp_manager = WarpManager(config, logger)
+    # One WarpManager for the whole process lifetime.  The TUI's [C] toggle
+    # reuses it, so a failed bring-up is retried against the same live egress
+    # instead of every keypress starting a fresh BuiltinWarpProxy whose SOCKS5
+    # listener either leaks (holding warp_socks5 until quit) or crashes the
+    # next press with "[Errno 10048] error while attempting to bind on
+    # address ('127.0.0.1', 25344)".
+    warp_manager = WarpManager(config, logger)
     try:
         routes = collect_routes(config, logger, warp_manager)
         relay = ExaMcpRelay(config, routes, logger)
