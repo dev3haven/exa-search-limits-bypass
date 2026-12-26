@@ -1,238 +1,11 @@
 #!/usr/bin/env python3
-"""A local, policy-compliant relay for the hosted Exa MCP endpoint.
+"""Local HTTP relay for the hosted Exa MCP endpoint.
 
-v1.6.4, this revision:
-  * The "[C] cloudflare+warp never starts" defect is fixed at the protocol
-    layer.  _WarpKeypair.encrypt/_WarpKeypair.decrypt composed the WireGuard
-    transport AEAD nonce backwards: counter (LE64) first, then 4 zero bytes.
-    The WireGuard spec composes it the other way round - "32 bits of zeros
-    followed by the 64-bit little-endian value of counter" (wireguard.com/
-    protocol, AEAD definition) - and wireguard-go writes the counter into
-    nonce[4:] of a zeroed 12-byte nonce (device/send.go RoutineEncryption;
-    the receive path mirrors it).  The consequence was exactly the reported
-    behavior: the handshake itself still completed, because every handshake
-    AEAD call uses the hardcoded all-zero counter-0 nonce, which is
-    identical under either byte order, so the session looked established
-    and the panel showed "cloudflare: starting... / warp: starting...".
-    But every transport packet was then encrypted under a nonce Cloudflare's
-    endpoint never accepts: the server silently dropped all of them, no TCP
-    data ever crossed the tunnel, the cdn-cgi/trace verification never saw
-    warp=on, and after warp_startup_timeout the toggle failed closed - on
-    every retry, on every network, no matter how many endpoints raced.  The
-    nonce composition now follows the spec (zeros first, LE64 counter
-    second) in both directions; nothing else in the tunnel, the candidate
-    racing, the lifecycle or the fail-closed behavior changed.  No new
-    dependencies: the fix is byte order only, and the relay keeps running
-    on the same modules as before.
+The relay exposes an MCP endpoint on localhost, forwards requests to the
+configured upstream, rotates User-Agent values and egress routes, retries
+transient failures, and can route traffic through FoxyProxy exports and a free
+anonymous Cloudflare WARP tunnel.
 
-v1.6.3, this revision:
-  * The built-in WARP tunnel now races Cloudflare's WARP endpoints over BOTH
-    address families, IPv6 anycast first.  The v1.6.2 candidate set was
-    IPv4-only (socket.getaddrinfo pinned to AF_INET, the UDP socket bound to
-    "0.0.0.0", resolved addresses truncated to two), so on a line that
-    filters outbound UDP to Cloudflare's IPv4 WARP ranges every handshake
-    initiation died silently - exactly the reported "WARP handshake gave up
-    after 12 attempt(s)" while jasonxu114514/opencode2api's WARP egress kept
-    working on the same network: its internal/warp keeps an IPv6 socket
-    beside the IPv4 one (internal/warp/bind.go simpleBind), resolves both
-    record types, prefers IPv6 endpoints (internal/warp/exit.go
-    preferIPv6Endpoints) and carries an IPv6 anycast fallback endpoint
-    (internal/warp/registrar.go fallbackEndpoints).  warp2s5, the project
-    the built-in tunnel is adapted from, orders its candidates IPv6-first
-    for the same measured reason.  The tunnel now opens one UDP socket per
-    family, sends every initiation to the IPv4 and IPv6 candidates alike,
-    and keeps using whichever endpoint actually answers for transport data.
-    A missing IPv6 route only removes the IPv6 candidates (send errors are
-    swallowed per endpoint); on an IPv4-only host the reachable candidate
-    set and the failure behavior are unchanged from v1.6.2.
-
-v1.6.2, this revision:
-  * [C] no longer freezes the whole panel while the WARP egress is being
-    brought up.  _toggle_cloudflare ran collect_routes (WarpManager
-    .ensure_ready: tunnel handshakes plus verify_warp_exit polling) on the
-    key-reader thread, so on a network that filters outbound UDP to
-    Cloudflare every hotkey ([F] [X] [V] [P] [S] [L] [H] and even [Q]) was
-    dead for the whole warp_startup_timeout (60s default) plus the
-    handshake give-up window - exactly the reported "handshake gave up
-    after 12 attempt(s)" followed by a panel that ignored every key.  The
-    toggle now runs on a daemon worker thread, the same way [P] runs the
-    probe: the key loop keeps reading keys immediately, a second [C] while
-    the bring-up is still running is ignored with a warning instead of
-    stacking another blocking call, and the panel shows "cloudflare: /
-    warp: starting..." until the bring-up succeeds or fails.  The fail-
-    closed behavior is unchanged: config and routes are only swapped in
-    after the WARP exit has proven warp=on; on failure the old routes stay
-    active and the old panel state is kept.
-  * The tunnel itself still needs outbound UDP to Cloudflare (WireGuard
-    ports 2408, 500, 1701, 4500 plus the alternates already raced); a
-    network that blocks all of them keeps the handshake from ever
-    completing, and the relay reports that instead of hanging the UI.
-
-v1.6.1, this revision:
-  * [C] (cloudflare+warp) actually turns the pair on now.  Three lifecycle
-    defects kept it off and produced the reported
-    "OSError: [Errno 10048] error while attempting to bind on address
-    ('127.0.0.1', 25344)" loop:
-      - main() only created the WarpManager when warp_enabled was already
-        on at startup, so with the default config every [C] keypress built
-        a throwaway manager inside collect_routes, started a new BuiltinWarpProxy
-        and, on failure, dropped it without stopping it.  The first press's
-        SOCKS5 listener kept 127.0.0.1:25344 bound forever, and every later
-        press crashed a fresh tunnel on that bound port (WinError 10048),
-        re-registered/re-read the account and re-logged "Reusing WARP
-        device" each time.  One manager now lives for the whole process
-        (also created as a fallback in the panel), so presses share the
-        live egress instead of leaking one per keypress.
-      - _start_builtin early-returned on an existing proxy even when that
-        proxy had errored or its thread had died; it now stops the dead
-        proxy and starts a fresh tunnel, so retrying [C] after a failure
-        really retries.
-      - BuiltinWarpProxy._run left half-started components (the WireGuard
-        UDP socket, timer tasks) running when the bootstrap failed mid-way,
-        e.g. on the SOCKS5 bind; they are shut down on the failure path now.
-  * The built-in tunnel races the full set of UDP ports the WARP WireGuard
-    endpoints are known to listen on (2408, 500, 1701, 4500 plus the
-    854-894 alternates, the same list warp2s5/warp-plus use), ordered
-    port-major the way warp2s5 orders its candidates.  A network that
-    filters the classic 2408 often still passes one of the alternates,
-    which is exactly the "WARP handshake gave up after 12 attempt(s)"
-    case.
-
-v1.6, this revision:
-  * The WARP egress no longer needs an external helper.  The relay ships a
-    built-in userspace tunnel adapted from mpmp666/warp2s5: a pure-Python
-    WireGuard client (Noise_IKpsk2 over UDP; BLAKE2s from hashlib, X25519 and
-    ChaCha20-Poly1305 from the cryptography package), a userspace IPv4/TCP
-    stack and a local SOCKS5 listener, all on one asyncio loop thread - no
-    wireproxy, no wg-quick, no TUN device, nothing outside pip packages.
-    warp_helper now defaults to "builtin"; the legacy value "wireproxy"
-    automatically falls back to the built-in tunnel when the binary is not
-    installed (the reported "WARP helper 'wireproxy' was not found on PATH"
-    error is gone), and naming a real helper binary still spawns it.
-  * WARP registration now persists the device client_id, and the tunnel
-    sends it as the WireGuard reserved header bytes (config.client_id ->
-    3 bytes) that Cloudflare's endpoint expects in every packet.  State
-    files written by v1.5 are refreshed once via GET /reg/{id} instead of
-    burning a fresh registration.
-  * Handshake initiations race the endpoint port set (2408 plus the 500 /
-    1701 / 4500 alternates the official client uses) and lock onto the
-    first endpoint that answers, so a network filtering one port still
-    brings the tunnel up.
-  * [C] now toggles cloudflare+warp together, as the panel label says:
-    browser-shaped headers plus the WARP egress route, rebuilt live through
-    the existing collect_routes path.
-
-v1.5, this revision:
-  * Root cause of the persistent Cloudflare refusals found by comparing with
-    jasonxu114514/opencode2api v1.5.2: that gateway does not beat Cloudflare
-    with headers at all. Since the "feat(egress): route free-model traffic
-    through userspace WARP" commit it carries its upstream traffic through a
-    userspace Cloudflare WARP tunnel (internal/warp: device registration
-    against api.cloudflareclient.com, WireGuard over UDP/2408, gVisor
-    netstack; adapted from sudogeeker/ai-route, MIT), so its requests leave
-    from a WARP exit that Cloudflare's own WAF does not block. No header set
-    - OpenCode v2, browser sec-ch-ua/Sec-Fetch, rotated User-Agents - can
-    cure a WAF block of the egress IP, which is exactly what the [C] mode
-    could not fix (documented here since v1.4). The missing piece was the
-    egress, not the headers.
-  * New WARP egress route replicating that approach end to end:
-      - warp_enabled turns it on. The relay registers a WARP device with
-        Cloudflare's client API (same call shape as opencode2api
-        internal/warp/registrar.go and the wgcf project: okhttp/3.12.1 +
-        CF-Client-Version a-6.3-1922, an X25519 keypair, POST /reg, PATCH
-        warp_enabled), persists the account in warp_state_file (chmod 600)
-        so restarts never re-register, and honors the registration 429 with
-        its Retry-After (12s default pause, 5min clamp - opencode2api's
-        pacing).
-      - write_warp_config emits a wgcf-style WireGuard profile for the
-        device.
-      - A userspace WireGuard-to-SOCKS5 runtime provides the tunnel without
-        root or TUN devices: by default wireproxy
-        (github.com/windtf/wireproxy, ISC; `wireproxy -c <profile>`) with
-        [Socks5] BindAddress on 127.0.0.1:25344. warp_helper names the
-        binary, warp_spawn=false uses an already-running runtime instead
-        (warp2s5, warp-plus, plain wireproxy -d, ...). WARP needs outbound
-        UDP to Cloudflare on port 2408; a network that blocks it prevents
-        the tunnel from coming up.
-      - Before the route is trusted, the exit is verified against
-        Cloudflare's trace endpoint: warp=on / warp=plus is required, the
-        verified egress IP is logged, and failures fail closed with the
-        reason (helper exit code, trace state, or timeout).
-      - The WARP SOCKS5 endpoint joins the route pool as label "warp" and
-        takes part in the existing auto-failover like any other route.
-  * Loopback bind fix required by the WARP route: force_ip_family pinned ALL
-    upstream sockets to the LAN's local address, which cannot reach a
-    loopback proxy (127.0.0.1). Binding is now skipped for loopback proxy
-    hosts; direct routes keep the documented IPv4 pin.
-  * New options: --warp/--no-warp, --warp-helper, --warp-socks5,
-    --warp-register (register + write the profile, then exit). The TUI help
-    and the status line show the WARP state.
-
-v1.4, this revision:
-  * Probe stop fixed on two levels. (1) The TUI hotkeys now normalize
-    Cyrillic keystrokes through the physical-key RU->EN layout map, so
-    [S]/[P]/[Q]/... work with a Russian keyboard layout active - pressing
-    the physical S key in a RU layout produced "ы" and silently matched
-    nothing. (2) All probe sleeps are interruptible: the stop event is
-    passed into run_probes and probe_delay sleeps use Event.wait(), so
-    [S] now stops the probe within the current request instead of waiting
-    out the configured delay; the stop flag is also honored right after
-    the handshake, which previously fired one extra search request.
-  * 403 diagnosis split into the three real upstream cases, each with its
-    own fix (Exa docs troubleshooting, checked 2026-12-25):
-      - Cloudflare HTML block page ("Attention Required!") -> the egress IP
-        is WAF-blocked; fix is another IPv4 exit (auto-failover to foxyproxy
-        routes, see below) - no header can cure an IP block.
-      - Keyless 403 on an IPv6 / proxied path -> Exa documents that keyless
-        access REQUIRES a direct IPv4 connection, so the new
-        force_ip_family option (default "ipv4") binds upstream sockets to a
-        local IPv4 address via a per-route httpx.AsyncHTTPTransport with
-        local_address; set "any"/"ipv6" only when relaying with an API key
-        or OAuth, where IPv6 is allowed.
-      - JSON 401/403 from Exa's own auth gate -> attach a key with the new
-        exa_api_key option (x-api-key is injected on requests that carry no
-        client auth) or use ?login OAuth.
-  * Automatic route failover: once a route answers with a Cloudflare block
-    page, or with a keyless JSON 401/403, it is marked blocked and removed
-    from rotation (auto_failover, default on). With native + foxyproxy
-    routes configured the relay silently fails over to the proxy exits; it
-    warns once per route and once when every route is dead.
-  * Persistent per-route httpx.AsyncHTTPTransport/AsyncClient pool with
-    connection keep-alive, replacing one AsyncClient per request; clients
-    are created on the shared event-loop thread, pruned when the foxyproxy
-    toggle rebuilds routes, and closed on shutdown. The IPv4 binding
-    lives on the transport, so forcing the family no longer needs a client
-    rebuild per request.
-  * Honest fingerprint limits documented in help: header mimicry cannot
-    change the TLS/JA3 fingerprint of python-httpx, and an IP-block is an
-    IP-block; [C] mode only helps where the gate is header-based.
-  * Free-tier facts re-verified against exa-labs/exa-mcp-server api/mcp.ts
-    on main (2026-12-25): RATE_LIMIT_QPS defaults to 2, RATE_LIMIT_DAILY
-    to 50, limiting applies ONLY to tools/call, auth priority is
-    x-api-key > Authorization Bearer (JWT OAuth or plain key) > ?exaApiKey=,
-    and 401 carries a WWW-Authenticate OAuth challenge. Endpoint path /mcp
-    confirmed against exa.ai/docs/get-started/exa-mcp (2026-12-25).
-  * OpenCode v2 User-Agent re-verified against jasonxu114514/opencode2api
-    v1.5.2 internal/httpx/client.go (2026-12-25): "opencode/latest/2.1.1/cli",
-    shape "opencode/<channel>/<version>/<name>"; upstream accepts a range
-    of versions and does not validate the number.
-  * Misc: fallback UA in fingerprint mode is the verified OpenCode UA
-    instead of an empty header (empty let httpx tag python-httpx); broken
-    pipes / connection resets on the downstream write are swallowed;
-    RelayLogger exposes a verbose property so the handler stops poking a
-    private attribute; the TUI panel shows API-key state and the count
-    of blocked routes.
-
-v1.3, previous revision:
-  * Diagnosed 403s: the hosted endpoint is fronted by a Cloudflare WAF that
-    blocks datacenter/hosting egress ranges BEFORE any auth or MCP logic,
-    and keyless access requires a direct IPv4 path. The relay detected the
-    block page, classified probe answers (ok/limited/blocked/auth/error),
-    showed a "blocked" counter in the panel and printed a one-shot
-    remediation hint (foxyproxy exit / x-api-key / OAuth).
-  * Probes always present the OpenCode v2 client header set.
-  * TUI panel corruption fixed: clipping is terminal-cell aware (emoji are
-    two cells) and always reserves one column.
 """
 
 from __future__ import annotations
@@ -291,7 +64,7 @@ try:
 except ModuleNotFoundError:  # checked where the built-in tunnel is started
     CRYPTOGRAPHY_AVAILABLE = False
 
-RELAY_VERSION = "1.6.4"
+RELAY_VERSION = "1.7.4"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -299,15 +72,28 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 # working; everything else the local client sent is dropped.
 FINGERPRINT_PASSTHROUGH_HEADERS = {"authorization", "x-api-key"}
 
+# MCP session continuity headers kept across fingerprint modes.  Without
+# mcp-session-id the server treats every request as a fresh session, and
+# without last-event-id a resumed stream cannot replay missed events.
+FINGERPRINT_STATE_HEADERS = {"mcp-session-id", "last-event-id"}
+
+# MCP transport state headers that must survive fingerprint mode as well, or
+# every rebuilt request would look like a brand-new session to the upstream
+# (initialize succeeds, then notifications/tools calls lose mcp-session-id)
+# and stream resumption loses Last-Event-ID. These are not credentials, so
+# they are kept separately from the auth passthrough set above.
+FINGERPRINT_STATE_HEADERS = {"mcp-session-id", "last-event-id"}
+
 # Latest MCP protocol revision this relay knows about; used as the
 # MCP-Protocol-Version header default in fingerprint modes.
 DEFAULT_OPENCODE_PROTOCOL_VERSION = "2025-11-25"
 
-# OpenCode 2.x client User-Agent, in the "opencode/<channel>/<version>/<name>"
-# shape the v2 client presents. Verified against jasonxu114514/opencode2api
-# v1.5.2 internal/httpx/client.go (2026-12-25); upstream accepts a range of
-# releases and does not validate the version number.
-OPENCODE_V2_USER_AGENT = "opencode/latest/2.1.1/cli"
+# OpenCode 2.x built-in Exa MCP request, captured from the standalone
+# OpenCode 2.6.7 CLI (2026-12-26): User-Agent is
+# "opencode/latest/2.6.7/cli" and every call carries W3C traceparent plus
+# the B3 single-header form derived from the same trace/span ids.
+OPENCODE_CLIENT_VERSION = "2.6.7"
+OPENCODE_V2_USER_AGENT = f"opencode/latest/{OPENCODE_CLIENT_VERSION}/cli"
 
 # Default User-Agent rotation list. Every request takes the next entry
 # (round-robin) instead of one fixed User-Agent. Browser versions are the
@@ -320,9 +106,8 @@ DEFAULT_USER_AGENTS: list[str] = [
 ]
 
 # Default probe count: matches the keyless free allowance defaults of the
-# hosted endpoint. Verified against exa-labs/exa-mcp-server api/mcp.ts on
-# main (2026-12-25): RATE_LIMIT_QPS defaults to 2 and RATE_LIMIT_DAILY to
-# 50, and limiting applies ONLY to tools/call — initialize,
+# hosted endpoint: RATE_LIMIT_QPS defaults to 2 and RATE_LIMIT_DAILY to 50,
+# and limiting applies ONLY to tools/call — initialize,
 # notifications/initialized and tools/list are free. Override with
 # --probe-count if Exa changes the published defaults.
 DEFAULT_PROBE_COUNT = 50
@@ -338,28 +123,38 @@ PROBE_PATH = "/mcp"
 # or "ipv6" when relaying with an API key or OAuth, which work over IPv6.
 FORCE_IP_FAMILY_CHOICES = ("any", "ipv4", "ipv6")
 
+# Routing presets exposed by routing_mode:
+#   auto           - keep the manual use_native_ip/foxyproxy_enabled/warp_enabled switches;
+#   foxyproxy_warp - mode 1: FoxyProxy routes plus the anonymous WARP route in one pool;
+#   foxyproxy_only - mode 2: FoxyProxy routes only, WARP is never started.
+# Preset modes also disable the native-IP route so traffic leaves only through
+# the selected exits.
+ROUTING_MODE_AUTO = "auto"
+ROUTING_MODE_FOXYPROXY_WARP = "foxyproxy_warp"
+ROUTING_MODE_FOXYPROXY_ONLY = "foxyproxy_only"
+ROUTING_MODE_CHOICES = (
+    ROUTING_MODE_AUTO,
+    ROUTING_MODE_FOXYPROXY_WARP,
+    ROUTING_MODE_FOXYPROXY_ONLY,
+)
+
 # ---------------------------------------------------------------------------
-# Cloudflare WARP egress (the opencode2api approach, see the v1.5 notes).
+# Cloudflare WARP egress.
 #
-# opencode2api v1.5.2 survives Cloudflare-fronted upstreams because it routes
-# traffic through a userspace Cloudflare WARP tunnel (internal/warp, adapted
-# from sudogeeker/ai-route, MIT), not because of its header set. This relay
-# replicates the egress: it registers a WARP device with Cloudflare's client
-# API, writes a WireGuard profile, and drives a userspace
-# WireGuard-to-SOCKS5 runtime (wireproxy by default) whose local SOCKS5
-# endpoint becomes a normal relay route.
+# The relay registers an anonymous WARP device with Cloudflare's client API
+# and drives a built-in userspace WireGuard-to-SOCKS5 tunnel whose local
+# SOCKS5 endpoint becomes a normal relay route.
 # ---------------------------------------------------------------------------
 # Cloudflare WARP client API base, paired with the Android client release the
-# CF-Client-Version header below names (verified against the wgcf project and
-# opencode2api internal/warp/registrar.go, 2026-12-26).
+# CF-Client-Version header below names.
 WARP_API_BASE = "https://api.cloudflareclient.com/v0a1922"
 WARP_API_HEADERS = {
     "User-Agent": "okhttp/3.12.1",
     "CF-Client-Version": "a-6.3-1922",
     "Content-Type": "application/json",
 }
-# Registration body: the same field set opencode2api internal/warp/registrar.go
-# sends. Cloudflare rate-limits device creation with 429 + Retry-After.
+# Registration body fields sent to Cloudflare. Cloudflare rate-limits device
+# creation with 429 + Retry-After.
 WARP_REGISTRATION_BODY: dict[str, str] = {
     "key": "",  # filled with the fresh public key at registration time
     "install_id": "",
@@ -370,31 +165,29 @@ WARP_REGISTRATION_BODY: dict[str, str] = {
     "serial_number": "",
     "locale": "en_US",
 }
-# Registration rate-limit pacing, handled the way opencode2api
-# internal/warp/registrar.go handles it: a default pause when Retry-After is
+# Registration rate-limit pacing: a default pause when Retry-After is
 # missing, a hard clamp so a hostile header cannot freeze the relay, and a
 # bounded number of retries.
 WARP_RATE_LIMIT_PAUSE = 12.0
 WARP_RATE_LIMIT_MAX = 300.0
 WARP_REGISTRATION_ATTEMPTS = 3
 # Exit verification: Cloudflare's trace endpoint reports warp=on / warp=plus
-# when the request really leaves through WARP.
-WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
-# UDP ports the WARP WireGuard endpoints are known to listen on; the built-in
-# tunnel races all of them.  Beyond the official client's classic 2408/500/
-# 1701/4500 set this includes the 854-894 alternates - the same ENDPOINT_PORTS
-# list mpmp666/warp2s5 uses ("ports the WARP wireguard endpoints are known to
-# listen on", the same anycast ranges warp-plus scans), because a network that
-# filters the classic ports often still passes one of the alternates.
+# when the request really leaves through WARP. The literal IPv6 anycast
+# address proves the tunnel's own IPv6 egress instead of the shared IPv4
+# WARP NAT address.
+WARP_TRACE_URL = "https://[2606:4700:4700::1111]/cdn-cgi/trace"
+# UDP ports WARP WireGuard endpoints are known to listen on; the built-in
+# tunnel races all of them. Beyond the classic 2408/500/1701/4500 set this
+# includes the 854-894 alternates, because a network that filters the classic
+# ports often still passes one of the alternates.
 WARP_FALLBACK_PORTS = (
     2408, 500, 1701, 4500, 854, 859, 864, 878, 880, 890, 891, 894,
 )
 
 # Known anycast WARP endpoint hosts raced beside the device's registered
-# endpoint, the same fallback set opencode2api keeps in
-# internal/warp/registrar.go (fallbackEndpoints), including the IPv6 anycast
-# address: on a network that filters UDP to Cloudflare's IPv4 WARP ranges
-# the IPv6 candidates are usually what still answers.
+# endpoint, including the IPv6 anycast address: on a network that filters UDP
+# to Cloudflare's IPv4 WARP ranges the IPv6 candidates are usually what still
+# answers.
 WARP_FALLBACK_ENDPOINTS = (
     "engage.cloudflareclient.com",
     "162.159.192.1",
@@ -402,26 +195,27 @@ WARP_FALLBACK_ENDPOINTS = (
     "2606:4700:d0::a29f:c001",
 )
 
-# Upper bound on raced endpoints per handshake attempt (opencode2api probes
-# at most probeCandidates=10 endpoints; this keeps the wider port sweep in
-# trade while bounding the per-attempt packet count).
+# Upper bound on raced endpoints per handshake attempt.
 WARP_MAX_ENDPOINTS = 24
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": "127.0.0.1:8947",
     "target": "https://mcp.exa.ai",
+    "routing_mode": ROUTING_MODE_AUTO,
     "use_native_ip": True,
     "foxyproxy_enabled": False,
     "foxyproxy_paths": [],
     "user_agent": "exa-mcp-local-relay/1.0",
     "user_agent_file": None,
     "user_agents": DEFAULT_USER_AGENTS,
-    "attempts": 2,
+    # 0 means unlimited: retries, rotations and request attempts keep cycling
+    # until a positive answer arrives or the caller stops the request.
+    "attempts": 0,
     "timeout_seconds": 30.0,
     "insecure_tls": False,
     "max_body_mb": 32,
-    "retry_statuses": [500, 502, 503, 504],
-    "retry_methods": ["GET", "HEAD", "OPTIONS"],
+    "retry_statuses": [429, 500, 502, 503, 504],
+    "retry_methods": ["GET", "HEAD", "POST", "OPTIONS"],
     "opencode_fingerprint": False,
     "cloudflare_fingerprint": False,
     "opencode_user_agent": None,
@@ -437,6 +231,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warp_config_file": "exa-warp.conf",
     "warp_verify_url": WARP_TRACE_URL,
     "warp_startup_timeout": 60.0,
+    "warp_rotate": True,
+    "warp_rotation_attempts": 0,
     "probe": False,
     "probe_count": DEFAULT_PROBE_COUNT,
     "probe_delay_seconds": 1.0,
@@ -536,9 +332,11 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "routes_none": "no routes",
         "routes_blocked": "{n} blocked",
         "foxyproxy_count": "{n} proxies",
+        "foxyproxy_prompt": "FoxyProxy JSON file path (empty to cancel): ",
         "keys": (
-            "⌨ [F] fingerprint  [C] cloudflare+warp  [X] foxyproxy  [V] verbose  "
-            "[P] probe  [S] stop  [L] language  [H] help  [Q] quit"
+            "⌨ [F] fingerprint  [C] cloudflare+warp  [X] foxyproxy  [A] foxyproxy file  "
+            "[M] routing mode  [V] verbose  [P] probe  [S] stop  [L] language  [H] help  "
+            "[Q] quit"
         ),
     },
     "ru": {
@@ -562,9 +360,10 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "routes_none": "нет маршрутов",
         "routes_blocked": "{n} блок.",
         "foxyproxy_count": "{n} прокси",
+        "foxyproxy_prompt": "Путь к JSON-файлу FoxyProxy (пусто - отмена): ",
         "keys": (
-            "⌨ [F] fingerprint  [C] cloudflare+warp  [X] foxyproxy  [V] verbose  "
-            "[P] probe  [S] стоп  [L] язык  [H] помощь  [Q] выход"
+            "⌨ [F] fingerprint  [C] cloudflare+warp  [X] foxyproxy  [A] файл foxyproxy  "
+            "[M] режим  [V] verbose  [P] probe  [S] стоп  [L] язык  [H] помощь  [Q] выход"
         ),
     },
 }
@@ -582,16 +381,23 @@ TUI_HELP: dict[str, list[str]] = {
         "               actually cures an egress-IP block.",
         "  foxyproxy    Routes are rebuilt live from the FoxyProxy JSON files listed",
         "               in foxyproxy_paths; [X] toggles them without a restart.",
+        "               [A] opens a console prompt for a FoxyProxy JSON file path:",
+        "               surrounding quotes are stripped, ~ and environment variables",
+        "               are expanded, and the file is validated before being added",
+        "               to foxyproxy_paths at runtime (not written back to the",
+        "               config file). Empty input, EOF or Ctrl+C cancels. Routes",
+        "               are rebuilt live; preset routing modes are preserved.",
+        "  routing_mode [M] cycles auto -> foxyproxy_warp (mode 1: FoxyProxy and",
+        "               anonymous WARP in one pool) -> foxyproxy_only (mode 2:",
+        "               FoxyProxy only, WARP is not started) -> auto.",
         "  warp         Routes upstream traffic through a Cloudflare WARP egress:",
         "               the relay registers a WARP device, then runs a built-in",
         "               userspace tunnel (pure-Python WireGuard client +",
-        "               userspace TCP stack + local SOCKS5 listener, adapted",
-        "               from github.com/mpmp666/warp2s5) - no external binary",
-        "               needed. Only the cryptography package and outbound UDP",
-        "               to Cloudflare (ports 2408, 500, 1701, 4500) are",
-        "               required. This is what jasonxu114514/opencode2api does",
-        "               to survive Cloudflare - header mimicry alone cannot",
-        "               fix an egress-IP block.",
+        "               userspace TCP stack + local SOCKS5 listener) - no",
+        "               external binary needed. Only the cryptography package",
+        "               and outbound UDP to Cloudflare (ports 2408, 500, 1701,",
+        "               4500) are required. Header mimicry alone cannot fix an",
+        "               egress-IP block; a userspace WARP tunnel can change it.",
         "  user_agents  Every request takes the next User-Agent from the config list",
         "               (round-robin) instead of one fixed OpenCode v2 User-Agent.",
         "  force_ip_family  Bind upstream sockets to a family: keyless access is",
@@ -600,14 +406,17 @@ TUI_HELP: dict[str, list[str]] = {
         "  exa_api_key  Injected as x-api-key on requests carrying no client auth;",
         "               cures JSON 401/403 auth-gate answers and raises your limits.",
         "  auto_failover  Routes answering with a Cloudflare block page (or a keyless",
-        "               JSON 401/403) are dropped from rotation automatically.",
+        "               JSON 401/403) are dropped from rotation automatically;",
+        "               anonymous WARP exits rotate until a positive answer.",
         "  probe        Randomized keyless web_search_exa calls against the free tier",
-        "               (defaults in api/mcp.ts: 50/day, 2 QPS; only tools/call",
-        "               counts). Probes always send the OpenCode v2 header set.",
+        "               (free tier defaults: 50/day, 2 QPS; only tools/call",
+        "               counts). Probes always send the OpenCode v2 header set and",
+        "               use the same unlimited retry/rotation path as relayed traffic.",
         "  blocked      403 + Cloudflare HTML page = this egress IP is WAF-blocked;",
         "               JSON 401/403 = Exa auth gate; keyless 403 on IPv6 = wrong",
-        "               family. Fix: [X] foxyproxy exit, force_ip_family=ipv4, or",
-        "               exa_api_key / OAuth (?login).",
+        "               family. Only free anonymous WARP exits are used: the relay",
+        "               keeps rotating fresh exits and retrying until a positive",
+        "               answer arrives or the probe is stopped.",
         "  verbose      Per-request logging above the panel (secrets redacted).",
     ],
     "ru": [
@@ -621,15 +430,23 @@ TUI_HELP: dict[str, list[str]] = {
         "               python-httpx, поэтому блок по IP лечит именно WARP-выход.",
         "  foxyproxy    Маршруты перестраиваются на лету из JSON-файлов FoxyProxy,",
         "               указанных в foxyproxy_paths; [X] переключает их без перезапуска.",
+        "               [A] выводит в консоли запрос пути к JSON-файлу FoxyProxy:",
+        "               кавычки по краям снимаются, ~ и переменные окружения",
+        "               раскрываются, файл проверяется перед добавлением в",
+        "               foxyproxy_paths на время работы (в файл конфига не",
+        "               записывается). Пустой ввод, EOF или Ctrl+C - отмена.",
+        "               Маршруты перестраиваются на лету; режим сохраняется.",
+        "  routing_mode [M] переключает auto -> foxyproxy_warp (режим 1: FoxyProxy",
+        "               и анонимный WARP в одном пуле) -> foxyproxy_only (режим 2:",
+        "               только FoxyProxy, WARP не запускается) -> auto.",
         "  warp         Направляет трафик через WARP-выход Cloudflare: релей",
         "               регистрирует WARP-устройство и запускает встроенный",
         "               userspace-туннель (чистый Python: WireGuard-клиент +",
-        "               userspace TCP-стек + локальный SOCKS5, по мотивам",
-        "               github.com/mpmp666/warp2s5) - без внешних утилит.",
-        "               Нужны только пакет cryptography и исходящий UDP к",
-        "               Cloudflare (порты 2408, 500, 1701, 4500). Именно так",
-        "               работает jasonxu114514/opencode2api против Cloudflare -",
-        "               одной мимикрией заголовков блок по IP не вылечить.",
+        "               userspace TCP-стек + локальный SOCKS5) - без внешних",
+        "               утилит. Нужны только пакет cryptography и исходящий UDP",
+        "               к Cloudflare (порты 2408, 500, 1701, 4500). Одна",
+        "               мимикрия заголовков блок по IP не лечит - нужен",
+        "               WARP-выход.",
         "  user_agents  Каждый запрос берёт следующий User-Agent из списка в конфиге",
         "               (по кругу) вместо одного фиксированного User-Agent OpenCode v2.",
         "  force_ip_family  Привязка сокетов к семейству: keyless-доступ по документации",
@@ -638,14 +455,17 @@ TUI_HELP: dict[str, list[str]] = {
         "  exa_api_key  Подставляется как x-api-key в запросы без клиентской авторизации;",
         "               лечит JSON 401/403 и поднимает ваши лимиты.",
         "  auto_failover  Маршруты с Cloudflare block page (или keyless JSON 401/403)",
-        "               автоматически выводятся из ротации.",
+        "               автоматически выводятся из ротации; анонимные WARP-выходы",
+        "               ротируются до положительного ответа.",
         "  probe        Случайные keyless-вызовы web_search_exa для проверки free tier",
-        "               (дефолты api/mcp.ts: 50/сутки, 2 QPS; лимитируется только",
-        "               tools/call). Всегда отправляют набор заголовков OpenCode v2.",
+        "               (лимиты free tier: 50/сутки, 2 QPS; лимитируется только",
+        "               tools/call). Всегда отправляют набор заголовков OpenCode v2 и",
+        "               используют тот же бесконечный путь retry/ротаций, что и релей.",
         "  blocked      403 + HTML-страница Cloudflare = WAF-блок этого IP;",
         "               JSON 401/403 = auth-гейт Exa; keyless 403 по IPv6 = неверное",
-        "               семейство. Лечение: [X] foxyproxy, force_ip_family=ipv4,",
-        "               exa_api_key / OAuth (?login).",
+        "               семейство. Используются только бесплатные анонимные WARP-выходы:",
+        "               релей ротирует свежие выходы и повторяет запрос до положительного",
+        "               ответа или остановки пробы.",
         "  verbose      Построчное логирование запросов над панелью (секреты скрыты).",
     ],
 }
@@ -669,6 +489,10 @@ def normalize_hotkey(key: str) -> str:
 
 class ConfigError(Exception):
     """Raised when the JSON configuration is invalid."""
+
+
+class RequestStopped(Exception):
+    """Raised when a caller asks an in-flight retry loop to stop."""
 
 
 class RelayLogger:
@@ -803,6 +627,23 @@ class RoutePool:
             self._blocked.add(label)
             return True
 
+    def replace(self, route: Route, active: bool = True) -> None:
+        """Replace a route with the same label (or append it) atomically.
+
+        Rotating a WARP exit reuses the "warp" label for the fresh tunnel;
+        the new exit starts active again while every other route keeps its
+        blocked state from before the rotation.
+        """
+        with self._lock:
+            for index, existing in enumerate(self._routes):
+                if existing.label == route.label:
+                    self._routes[index] = route
+                    break
+            else:
+                self._routes.append(route)
+            if active:
+                self._blocked.discard(route.label)
+
     @property
     def blocked_labels(self) -> list[str]:
         with self._lock:
@@ -836,9 +677,37 @@ class UserAgentRotator:
             return agent
 
 
+def _opencode_accept_encoding() -> str:
+    """Match OpenCode's Accept-Encoding with decoders httpx can decode."""
+    encodings = ["gzip", "deflate"]
+    if importlib.util.find_spec("brotli") or importlib.util.find_spec("brotlicffi"):
+        encodings.append("br")
+    if importlib.util.find_spec("zstandard"):
+        encodings.append("zstd")
+    return ", ".join(encodings)
+
+
+OPENCODE_ACCEPT_ENCODING = _opencode_accept_encoding()
+
+
+def _opencode_trace_headers() -> dict[str, str]:
+    """Generate W3C traceparent and B3 headers like OpenCode's client."""
+    trace_id = secrets.token_hex(16)
+    span_id = secrets.token_hex(8)
+    parent_id = secrets.token_hex(8)
+    return {
+        "traceparent": "00-%s-%s-01" % (trace_id, span_id),
+        "b3": "%s-%s-1-%s" % (trace_id, span_id, parent_id),
+    }
+
+
 class ExaMcpRelay:
     def __init__(
-        self, config: dict[str, Any], routes: list[Route], logger: RelayLogger
+        self,
+        config: dict[str, Any],
+        routes: list[Route],
+        logger: RelayLogger,
+        route_rotator: Optional[Callable[[], Optional[Route]]] = None,
     ) -> None:
         target = str(config["target"])
         parsed = urlparse(target)
@@ -847,6 +716,9 @@ class ExaMcpRelay:
         self.target_base = target.rstrip("/")
         self.config = config
         self.route_pool = RoutePool(routes)
+        self._route_rotator = route_rotator
+        self._rotation_lock = threading.Lock()
+        self._route_epoch = 0
         self.user_agent = resolve_user_agent(config)
         self.ua_rotator = UserAgentRotator(list(config["user_agents"]))
         self._logger = logger
@@ -882,15 +754,42 @@ class ExaMcpRelay:
 
     def set_routes(self, routes: list[Route]) -> None:
         """Swap the route pool atomically (used by the FoxyProxy toggle)."""
-        self.route_pool = RoutePool(routes)
-        # Drop pooled clients whose route is gone; close them on the loop.
-        active_labels = {route.label for route in routes}
-        stale = [
-            key for key in self._clients if key[0] not in active_labels
-        ]
+        with self._rotation_lock:
+            self.route_pool = RoutePool(routes)
+            self._route_epoch += 1
+            self._all_blocked_reported = False
+            active_labels = {route.label for route in routes}
+            stale = [
+                key for key in self._clients if key[0] not in active_labels
+            ]
+            for key in stale:
+                client = self._clients.pop(key)
+                self._loop.submit(self._close_client(client))
+
+    def _drop_route_clients(self, label: str, wait: bool = False) -> None:
+        """Drop pooled clients for one route label and close them on the loop."""
+        stale = [key for key in self._clients if key[0] == label]
         for key in stale:
             client = self._clients.pop(key)
-            self._loop.submit(self._close_client(client))
+            if wait:
+                try:
+                    self._loop.run(self._close_client(client), timeout=10.0)
+                except Exception:
+                    pass
+            else:
+                self._loop.submit(self._close_client(client))
+
+    def _replace_route(self, route: Route) -> None:
+        """Swap one route for a fresh exit (WARP rotation) and reset its client.
+
+        The caller holds _rotation_lock.  The old pooled HTTP client may still
+        hold keep-alive connections through the stopped tunnel, so it is
+        dropped and closed; the next request builds a fresh client.
+        """
+        self.route_pool.replace(route, active=True)
+        self._drop_route_clients(route.label, wait=False)
+        self._all_blocked_reported = False
+        self._route_epoch += 1
 
     @staticmethod
     async def _close_client(client: httpx.AsyncClient) -> None:
@@ -960,8 +859,11 @@ class ExaMcpRelay:
     def _next_user_agent(self, fingerprint: bool) -> str:
         """Pick the User-Agent for one request.
 
-        The user_agents rotation list has priority in every mode; the fixed
-        OpenCode v2 User-Agent is only a fallback when the list is empty.
+        The user_agents rotation list has priority for ordinary relay
+        requests; the fixed OpenCode v2 User-Agent is the fingerprint-mode
+        fallback when the list is empty.  Native mode still uses the
+        configured fallback user_agent, and never injects OpenCode-only
+        headers.
         """
         rotated = self.ua_rotator.next()
         if rotated:
@@ -973,8 +875,7 @@ class ExaMcpRelay:
             # Never fall back to an empty header: unset lets httpx tag every
             # request with its own python-httpx User-Agent, which is not
             # part of any client fingerprint. The verified OpenCode v2 value
-            # is the neutral fallback (jasonxu114514/opencode2api v1.5.2,
-            # internal/httpx/client.go, checked 2026-12-25).
+            # is the neutral fallback.
             return OPENCODE_V2_USER_AGENT
         return self.user_agent
 
@@ -1001,7 +902,7 @@ class ExaMcpRelay:
         # exa_api_key is a relay-level credential: it is injected only when
         # the client did not send its own auth, so per-request keys from
         # ?exaApiKey=/x-api-key clients always win (priority documented in
-        # api/mcp.ts: x-api-key > Authorization Bearer > ?exaApiKey=).
+        # upstream auth priority: x-api-key > Authorization Bearer > ?exaApiKey=).
         lowered = {name.lower() for name in headers}
         configured_key = self.config.get("exa_api_key")
         if (
@@ -1019,7 +920,10 @@ class ExaMcpRelay:
         headers: dict[str, str] = {}
         for name, value in client_headers:
             lower_name = name.lower()
-            if lower_name in REQUEST_HEADERS_TO_SKIP:
+            if lower_name in REQUEST_HEADERS_TO_SKIP or lower_name == "user-agent":
+                # The relay always injects its selected/rotated User-Agent
+                # afterwards; keeping the client's key in another case would
+                # send a duplicate and silently defeat the rotation.
                 continue
             headers[name] = value
         headers["Accept-Encoding"] = "identity"
@@ -1030,13 +934,17 @@ class ExaMcpRelay:
     ) -> dict[str, str]:
         # Rebuild the header set the way an OpenCode v2 built-in Exa MCP
         # client presents it, so the upstream sees an opencode-shaped
-        # fingerprint instead of whatever the local MCP client sent. Only
-        # authentication headers are passed through untouched.
+        # fingerprint instead of whatever the local MCP client sent.  Only
+        # authentication and MCP session state headers pass through
+        # untouched; transport headers are rebuilt below.
         headers: dict[str, str] = {}
         protocol_version = str(self.config["opencode_protocol_version"])
         for name, value in client_headers:
             lower_name = name.lower()
-            if lower_name in FINGERPRINT_PASSTHROUGH_HEADERS:
+            if (
+                lower_name in FINGERPRINT_PASSTHROUGH_HEADERS
+                or lower_name in FINGERPRINT_STATE_HEADERS
+            ):
                 headers[name] = value
             elif lower_name == "mcp-protocol-version":
                 # Honor the client's protocol revision when it provides one.
@@ -1047,7 +955,8 @@ class ExaMcpRelay:
         if protocol_version:
             headers["MCP-Protocol-Version"] = protocol_version
         headers["User-Agent"] = user_agent
-        headers["Accept-Encoding"] = "identity"
+        headers["Accept-Encoding"] = OPENCODE_ACCEPT_ENCODING
+        headers.update(_opencode_trace_headers())
         return headers
 
     def _chrome_client_hints(self, user_agent: str) -> dict[str, str]:
@@ -1084,12 +993,16 @@ class ExaMcpRelay:
         # Present the request the way a real browser page would when it calls
         # the hosted MCP endpoint from JavaScript: full Sec-Fetch metadata,
         # Chromium client hints and a rotated browser User-Agent. Only
-        # authentication headers pass through from the local client.
+        # authentication and MCP session state headers pass through from the
+        # local client.
         headers: dict[str, str] = {}
         protocol_version = str(self.config["opencode_protocol_version"])
         for name, value in client_headers:
             lower_name = name.lower()
-            if lower_name in FINGERPRINT_PASSTHROUGH_HEADERS:
+            if (
+                lower_name in FINGERPRINT_PASSTHROUGH_HEADERS
+                or lower_name in FINGERPRINT_STATE_HEADERS
+            ):
                 headers[name] = value
             elif lower_name == "mcp-protocol-version":
                 protocol_version = value
@@ -1114,33 +1027,64 @@ class ExaMcpRelay:
         client_headers: list[tuple[str, str]],
         fingerprint: Optional[bool] = None,
         cloudflare: Optional[bool] = None,
-    ) -> tuple[int, list[tuple[str, str]], bytes]:
-        route = self.route_pool.next()
-        self._logger.debug("route: %s", route.label)
-        client = self._get_client(route)
-        response = await client.request(
-            method,
-            self.target_base + path,
-            content=body if body else None,
-            headers=self.build_headers(
-                client_headers, body,
-                fingerprint=fingerprint, cloudflare=cloudflare,
-            ),
-        )
-        content = await response.aread()
-        self._note_route_result(
-            route, response.status_code, content, client_headers
-        )
-        return response.status_code, list(response.headers.multi_items()), content
+    ) -> tuple[int, list[tuple[str, str]], bytes, str]:
+        attempted: set[str] = set()
+        last_result: Optional[tuple[int, list[tuple[str, str]], bytes, str]] = None
+        while True:
+            route = self.route_pool.next()
+            if route.label in attempted:
+                # Every route available to this request was tried and
+                # refused; hand back the latest real upstream answer.
+                return last_result if last_result is not None else (502, [], b"", "")
+            attempted.add(route.label)
+            self._logger.debug("route: %s", route.label)
+            client = self._get_client(route)
+            try:
+                response = await client.request(
+                    method,
+                    self.target_base + path,
+                    content=body if body else None,
+                    headers=self.build_headers(
+                        client_headers, body,
+                        fingerprint=fingerprint, cloudflare=cloudflare,
+                    ),
+                )
+            except (httpx.HTTPError, OSError) as exc:
+                # Tag the error with the route that failed so perform() only
+                # rotates the anonymous WARP exit when WARP itself failed,
+                # instead of registering a new device after every FoxyProxy
+                # network hiccup.
+                try:
+                    setattr(exc, "_route_label", route.label)
+                except Exception:
+                    pass
+                raise
+            content = await response.aread()
+            status = response.status_code
+            headers = list(response.headers.multi_items())
+            last_result = (status, headers, content, route.label)
+            blocked = self._note_route_result(
+                route, status, content, client_headers
+            )
+            if not blocked:
+                return last_result
+            active = set(self.route_pool.routes) - {
+                r for r in self.route_pool.routes
+                if r.label in set(self.route_pool.blocked_labels)
+            }
+            if not any(r.label not in attempted for r in active):
+                return last_result
+            self._logger.info(
+                "failing over within the same request to another active route"
+            )
 
-    def _note_route_result(
+    def _route_refusal_reason(
         self,
-        route: Route,
         status: int,
         content: bytes,
         client_headers: list[tuple[str, str]],
-    ) -> None:
-        """Fail a route out of rotation when the upstream provably refuses it.
+    ) -> Optional[str]:
+        """Describe a route-level refusal that another exit can cure.
 
         Two distinct refusals matter:
           - Cloudflare HTML block page: the egress IP never reaches Exa;
@@ -1150,18 +1094,32 @@ class ExaMcpRelay:
             network path the server cannot verify).
         """
         if not bool(self.config["auto_failover"]):
-            return
-        blocked_reason: Optional[str] = None
+            return None
         if is_cloudflare_block_page(content):
-            blocked_reason = "Cloudflare 403 block page (egress IP is WAF-blocked)"
-        elif status in (401, 403) and not self._request_has_auth(client_headers):
-            blocked_reason = (
+            return "Cloudflare 403 block page (egress IP is WAF-blocked)"
+        if status in (401, 403) and not self._request_has_auth(client_headers):
+            return (
                 "keyless JSON %d (auth gate: this route cannot do keyless)" % status
             )
+        return None
+
+    def _note_route_result(
+        self,
+        route: Route,
+        status: int,
+        content: bytes,
+        client_headers: list[tuple[str, str]],
+    ) -> bool:
+        """Fail a route out of rotation when the upstream provably refuses it.
+
+        Returns True when the answer is a refusal that another route can
+        cure, so the caller may fail over within the same request.
+        """
+        blocked_reason = self._route_refusal_reason(status, content, client_headers)
         if blocked_reason is None:
-            return
+            return False
         if not self.route_pool.mark_blocked(route.label):
-            return
+            return True
         self._logger.warning(
             "route %s failed over: %s; removing it from rotation",
             route.label,
@@ -1171,10 +1129,10 @@ class ExaMcpRelay:
         if remaining == 0 and not self._all_blocked_reported:
             self._all_blocked_reported = True
             self._logger.warning(
-                "every route is blocked upstream. Remedies: enable foxyproxy "
-                "[X] with a different IPv4 exit, set force_ip_family=ipv4 for "
-                "keyless access, or configure exa_api_key / OAuth (?login)."
+                "every route is blocked upstream; retries continue with "
+                "fresh anonymous WARP exits whenever rotation is available"
             )
+            return True
         elif remaining > 0:
             self._logger.info(
                 "%d route(s) still active: %s",
@@ -1185,9 +1143,77 @@ class ExaMcpRelay:
                     if route.label not in set(self.route_pool.blocked_labels)
                 ),
             )
+        return True
+
+    def _rotate_warp_route(self, epoch: int) -> str:
+        """Ask the rotator for a fresh anonymous WARP exit after a failure.
+
+        Returns "rotated" when the pool now holds a fresh exit, "unavailable"
+        when rotation is disabled, unsupported or out of a finite budget, and
+        "failed" when a rotation was attempted but did not produce an exit and
+        may be retried. The epoch captured before the attempt makes concurrent
+        requests share one rotation: if another request already swapped the
+        exit while this one waited on the lock, it simply retries against the
+        new route.
+        """
+        if self._route_rotator is None or not bool(
+            self.config.get("warp_rotate", True)
+        ):
+            return "unavailable"
+        if not any(route.label == "warp" for route in self.route_pool.routes):
+            return "unavailable"
+        with self._rotation_lock:
+            if self._route_epoch != epoch:
+                return "rotated"
+            # Close pooled clients on the old exit before the rotator stops
+            # its tunnel, so SOCKS5 handlers finish while the loop is alive.
+            self._drop_route_clients("warp", wait=True)
+            try:
+                route = self._route_rotator()
+            except WarpRotationUnavailable as exc:
+                self._logger.warning("WARP exit rotation is unavailable: %s", exc)
+                return "unavailable"
+            except Exception as exc:
+                self._logger.warning(
+                    "WARP rotation failed: %s: %s", exc.__class__.__name__, exc
+                )
+                return "failed"
+            if route is None:
+                self._logger.warning(
+                    "WARP rotation attempt produced no fresh exit; retrying"
+                )
+                return "failed"
+            self._replace_route(route)
+            self._logger.info(
+                "fresh WARP exit is active; retrying the failed request"
+            )
+            return "rotated"
 
     def should_retry_response(self, method: str, status: int) -> bool:
         return method in self._retry_methods and status in self._retry_statuses
+
+    @staticmethod
+    def _check_stop(should_stop: Optional[Callable[[], bool]]) -> None:
+        if should_stop is not None and should_stop():
+            raise RequestStopped()
+
+    @classmethod
+    def _sleep_with_stop(
+        cls, seconds: float, should_stop: Optional[Callable[[], bool]]
+    ) -> None:
+        """Sleep between retries in short slices so a stop request is prompt."""
+        cls._check_stop(should_stop)
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.1, remaining))
+            cls._check_stop(should_stop)
+
+    @staticmethod
+    def _retry_backoff(attempt: int) -> float:
+        return min(2.0, 0.25 * (2 ** min(max(attempt - 1, 0), 4)))
 
     def perform(
         self,
@@ -1195,40 +1221,145 @@ class ExaMcpRelay:
         path: str,
         body: bytes,
         client_headers: list[tuple[str, str]],
+        *,
+        fingerprint: Optional[bool] = None,
+        cloudflare: Optional[bool] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> tuple[int, list[tuple[str, str]], bytes]:
-        attempts = int(self.config["attempts"])
-        last_error: Optional[BaseException] = None
+        """Relay one request through the shared retry, failover and rotation path.
 
-        for attempt in range(attempts):
+        attempts=0 means unlimited: transport errors, configured retry
+        statuses and route-level refusals (Cloudflare block page or keyless
+        auth gate) keep cycling until a non-refusal answer arrives or
+        should_stop asks the loop to stop. A failure on the WARP route (or an
+        untagged failure) rotates the WARP exit to a fresh anonymous device
+        when the rotator exists; retryable statuses and transport errors also
+        rotate when possible, otherwise they retry the pool after a short
+        backoff. A refusal from a FoxyProxy route returns the real upstream
+        answer instead of rotating WARP. A positive finite attempts value
+        bounds the upstream requests per call and returns the last real
+        upstream answer (or a 502 transport error body) once exhausted.
+        """
+        attempts = int(self.config["attempts"])
+        unlimited = attempts <= 0
+        attempt = 0
+        last_error: Optional[BaseException] = None
+        last_result: Optional[tuple[int, list[tuple[str, str]], bytes]] = None
+        limit_label = "unlimited" if unlimited else str(attempts)
+
+        while unlimited or attempt < attempts:
+            self._check_stop(should_stop)
+            attempt += 1
+            epoch = self._route_epoch
             try:
-                status, headers, content = self._loop.run(
-                    self.attempt_once(method, path, body, client_headers),
+                status, headers, content, failed_route = self._loop.run(
+                    self.attempt_once(
+                        method,
+                        path,
+                        body,
+                        client_headers,
+                        fingerprint=fingerprint,
+                        cloudflare=cloudflare,
+                    ),
                     timeout=float(self.config["timeout_seconds"]) + 30.0,
                 )
             except (httpx.HTTPError, OSError) as exc:
                 last_error = exc
+                failed_route = getattr(exc, "_route_label", None)
                 self._logger.debug(
-                    "attempt %d/%d transport error: %s: %s",
-                    attempt + 1,
-                    attempts,
+                    "attempt %d/%s transport error on route %s: %s: %s",
+                    attempt,
+                    limit_label,
+                    failed_route or "unknown",
                     exc.__class__.__name__,
                     exc,
                 )
-                if attempt + 1 < attempts:
-                    time.sleep(min(2.0, 0.25 * (2**attempt)))
+                if not unlimited and attempt >= attempts:
+                    break
+                self._check_stop(should_stop)
+                # Only WARP has a rotatable exit; FoxyProxy transport errors
+                # are retried on the pool after a short backoff instead of
+                # registering a fresh WARP device.
+                if failed_route in (None, "warp"):
+                    outcome = self._rotate_warp_route(epoch)
+                else:
+                    outcome = "unavailable"
+                if outcome != "rotated":
+                    self._sleep_with_stop(
+                        self._retry_backoff(attempt), should_stop
+                    )
                 continue
 
-            if self.should_retry_response(method, status) and attempt + 1 < attempts:
+            last_error = None
+            last_result = (status, headers, content)
+            refusal = self._route_refusal_reason(status, content, client_headers)
+            if refusal is not None:
                 self._logger.debug(
-                    "attempt %d/%d retryable status %d", attempt + 1, attempts, status
+                    "attempt %d/%s refused by route %s (%s)",
+                    attempt,
+                    limit_label,
+                    failed_route or "unknown",
+                    refusal,
                 )
-                time.sleep(min(2.0, 0.25 * (2**attempt)))
+                if not unlimited and attempt >= attempts:
+                    return status, headers, content
+                self._check_stop(should_stop)
+                # A refusal from a FoxyProxy route cannot be cured by rotating
+                # the WARP exit; return the real upstream answer instead of
+                # burning fresh anonymous WARP registrations in a loop.
+                if failed_route in (None, "warp"):
+                    outcome = self._rotate_warp_route(epoch)
+                else:
+                    outcome = "unavailable"
+                if outcome == "rotated":
+                    continue
+                if outcome == "unavailable":
+                    return status, headers, content
+                self._logger.debug(
+                    "attempt %d/%s rotation did not produce an exit; retrying",
+                    attempt,
+                    limit_label,
+                )
+                self._sleep_with_stop(self._retry_backoff(attempt), should_stop)
                 continue
+
+            if self.should_retry_response(method, status):
+                self._logger.debug(
+                    "attempt %d/%s retryable status %d from route %s",
+                    attempt,
+                    limit_label,
+                    status,
+                    failed_route or "unknown",
+                )
+                if not unlimited and attempt >= attempts:
+                    return status, headers, content
+                self._check_stop(should_stop)
+                # Retryable statuses on a FoxyProxy route are retried after a
+                # backoff; rotating WARP there would be unrelated to the cause.
+                if failed_route in (None, "warp"):
+                    outcome = self._rotate_warp_route(epoch)
+                else:
+                    outcome = "unavailable"
+                if outcome != "rotated":
+                    self._sleep_with_stop(
+                        self._retry_backoff(attempt), should_stop
+                    )
+                continue
+
             return status, headers, content
 
-        message = "No upstream route produced a response"
         if last_error is not None:
-            message = f"Upstream transport error: {last_error.__class__.__name__}"
+            message = (
+                f"Upstream transport error: {last_error.__class__.__name__}"
+            )
+        else:
+            message = "No upstream route produced a response"
+        if last_error is not None:
+            self._logger.error("%s", message)
+            error_body = json.dumps({"error": message}).encode("utf-8")
+            return 502, [("Content-Type", "application/json")], error_body
+        if last_result is not None:
+            return last_result
         self._logger.error("%s", message)
         error_body = json.dumps({"error": message}).encode("utf-8")
         return 502, [("Content-Type", "application/json")], error_body
@@ -1457,11 +1588,12 @@ class RelayHandler(BaseHTTPRequestHandler):
 
 
 def default_config_path() -> Path:
-    return Path.cwd() / CONFIG_NAME
+    return Path(__file__).resolve().parent / CONFIG_NAME
 
 
 def write_default_config(path: Path) -> None:
     payload = json.dumps(DEFAULT_CONFIG, indent=2, sort_keys=True) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(payload, encoding="utf-8")
     try:
         os.chmod(path, 0o600)
@@ -1519,6 +1651,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "opencode_fingerprint",
         "cloudflare_fingerprint",
         "auto_failover",
+        "warp_rotate",
         "probe",
     ):
         if not isinstance(config[key], bool):
@@ -1534,6 +1667,18 @@ def validate_config(config: dict[str, Any]) -> None:
         isinstance(item, str) and item.strip() for item in config["foxyproxy_paths"]
     ):
         raise ConfigError("foxyproxy_paths must be a list of nonempty strings")
+    if str(config["routing_mode"]) not in ROUTING_MODE_CHOICES:
+        raise ConfigError(
+            "routing_mode must be one of: " + ", ".join(ROUTING_MODE_CHOICES)
+        )
+    if str(config["routing_mode"]) in (
+        ROUTING_MODE_FOXYPROXY_WARP,
+        ROUTING_MODE_FOXYPROXY_ONLY,
+    ) and not config["foxyproxy_paths"]:
+        raise ConfigError(
+            "routing_mode %s requires at least one FoxyProxy JSON file in "
+            "foxyproxy_paths" % config["routing_mode"]
+        )
 
     if config["user_agent"] is not None and not isinstance(config["user_agent"], str):
         raise ConfigError("user_agent must be null or a string")
@@ -1546,8 +1691,14 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigError("user_agents must be a list of nonempty User-Agent strings")
 
-    if not isinstance(config["attempts"], int) or not 1 <= config["attempts"] <= 5:
-        raise ConfigError("attempts must be an integer from 1 to 5")
+    if (
+        not isinstance(config["attempts"], int)
+        or isinstance(config["attempts"], bool)
+        or config["attempts"] < 0
+    ):
+        raise ConfigError(
+            "attempts must be a nonnegative integer (0 = unlimited)"
+        )
     if (
         not isinstance(config["timeout_seconds"], (int, float))
         or isinstance(config["timeout_seconds"], bool)
@@ -1561,18 +1712,22 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigError("max_body_mb must be an integer from 1 to 128")
 
-    allowed_retry_statuses = {408, 500, 502, 503, 504}
+    allowed_retry_statuses = {408, 429, 500, 502, 503, 504}
     if not isinstance(config["retry_statuses"], list) or not all(
         isinstance(status, int) and status in allowed_retry_statuses
         for status in config["retry_statuses"]
     ):
-        raise ConfigError("retry_statuses may only contain 408, 500, 502, 503, 504")
-    allowed_retry_methods = {"GET", "HEAD", "OPTIONS"}
+        raise ConfigError(
+            "retry_statuses may only contain 408, 429, 500, 502, 503, 504"
+        )
+    allowed_retry_methods = {"GET", "HEAD", "POST", "OPTIONS"}
     if not isinstance(config["retry_methods"], list) or not all(
         isinstance(method, str) and method.upper() in allowed_retry_methods
         for method in config["retry_methods"]
     ):
-        raise ConfigError("retry_methods may only contain GET, HEAD, and OPTIONS")
+        raise ConfigError(
+            "retry_methods may only contain GET, HEAD, POST, and OPTIONS"
+        )
 
     if config["opencode_user_agent"] is not None and not isinstance(
         config["opencode_user_agent"], str
@@ -1617,6 +1772,15 @@ def validate_config(config: dict[str, Any]) -> None:
         or not 5 <= float(config["warp_startup_timeout"]) <= 600
     ):
         raise ConfigError("warp_startup_timeout must be a number from 5 to 600")
+    if (
+        not isinstance(config["warp_rotation_attempts"], int)
+        or isinstance(config["warp_rotation_attempts"], bool)
+        or config["warp_rotation_attempts"] < 0
+    ):
+        raise ConfigError(
+            "warp_rotation_attempts must be a nonnegative integer "
+            "(0 = unlimited)"
+        )
 
     if (
         not isinstance(config["probe_count"], int)
@@ -1630,6 +1794,47 @@ def validate_config(config: dict[str, Any]) -> None:
         or not 0 <= float(config["probe_delay_seconds"]) <= 60
     ):
         raise ConfigError("probe_delay_seconds must be a number from 0 to 60")
+
+
+def effective_route_settings(
+    config: dict[str, Any],
+) -> tuple[bool, bool, bool]:
+    """Return effective (foxyproxy_enabled, use_native_ip, warp_enabled).
+
+    Preset routing_mode values override the manual switches so callers that
+    rebuild routes (main, probes, TUI toggles) always get the mode's exits:
+    mode 1 enables FoxyProxy and anonymous WARP together, mode 2 enables
+    FoxyProxy only, and both disable the native-IP route.
+    """
+    mode = str(config.get("routing_mode", ROUTING_MODE_AUTO))
+    if mode == ROUTING_MODE_FOXYPROXY_WARP:
+        return True, False, True
+    if mode == ROUTING_MODE_FOXYPROXY_ONLY:
+        return True, False, False
+    return (
+        bool(config["foxyproxy_enabled"]),
+        bool(config["use_native_ip"]),
+        bool(config["warp_enabled"]),
+    )
+
+
+def apply_routing_mode(config: dict[str, Any]) -> dict[str, Any]:
+    """Write preset routing_mode overrides into the manual route flags."""
+    mode = str(config.get("routing_mode", ROUTING_MODE_AUTO))
+    if mode not in ROUTING_MODE_CHOICES:
+        raise ConfigError(
+            "routing_mode must be one of: " + ", ".join(ROUTING_MODE_CHOICES)
+        )
+    if mode in (ROUTING_MODE_FOXYPROXY_WARP, ROUTING_MODE_FOXYPROXY_ONLY):
+        if not config.get("foxyproxy_paths"):
+            raise ConfigError(
+                "routing_mode %s requires at least one FoxyProxy JSON file in "
+                "foxyproxy_paths" % mode
+            )
+        config["foxyproxy_enabled"] = True
+        config["use_native_ip"] = False
+        config["warp_enabled"] = mode == ROUTING_MODE_FOXYPROXY_WARP
+    return config
 
 
 def resolve_user_agent(config: dict[str, Any]) -> str:
@@ -1668,7 +1873,9 @@ def format_proxy_host(host: str) -> str:
     return host
 
 
-def parse_foxyproxy_file(path: Path, logger: RelayLogger) -> list[str]:
+def parse_foxyproxy_file(
+    path: Path, logger: Optional[RelayLogger] = None
+) -> list[str]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -1677,7 +1884,14 @@ def parse_foxyproxy_file(path: Path, logger: RelayLogger) -> list[str]:
     if isinstance(data, list):
         entries = data
     elif isinstance(data, dict):
-        entries = data.get("proxies", [])
+        # FoxyProxy Standard v8/v9 stores its proxy list under "data";
+        # older exports use "proxies".  Both shapes appear in the wild.
+        if isinstance(data.get("proxies"), list):
+            entries = data["proxies"]
+        elif isinstance(data.get("data"), list):
+            entries = data["data"]
+        else:
+            entries = []
     else:
         entries = []
     if not isinstance(entries, list):
@@ -1716,7 +1930,8 @@ def parse_foxyproxy_file(path: Path, logger: RelayLogger) -> list[str]:
 
     if not proxies:
         raise ConfigError(f"No active HTTP or SOCKS5 proxies found in {path}")
-    logger.info("Loaded %d proxies from %s", len(proxies), path)
+    if logger is not None:
+        logger.info("Loaded %d proxies from %s", len(proxies), path)
     return proxies
 
 
@@ -1725,17 +1940,34 @@ def collect_routes(
     logger: RelayLogger,
     warp_manager: Optional[WarpManager] = None,
 ) -> list[Route]:
+    mode = str(config.get("routing_mode", ROUTING_MODE_AUTO))
+    foxyproxy_enabled, use_native_ip, warp_enabled = effective_route_settings(
+        config
+    )
+    if mode != ROUTING_MODE_AUTO:
+        logger.info(
+            "Routing mode: %s (FoxyProxy + %s, native IP disabled)",
+            mode,
+            "anonymous WARP" if warp_enabled else "no WARP",
+        )
+
     routes: list[Route] = []
-    if config["use_native_ip"]:
+    if use_native_ip:
         routes.append(Route(label="native", proxy=None))
 
     proxy_urls: list[str] = []
-    if config["foxyproxy_enabled"]:
+    if foxyproxy_enabled:
         for raw_path in config["foxyproxy_paths"]:
             path = Path(raw_path).expanduser()
             if not path.is_file():
                 raise ConfigError(f"FoxyProxy configuration does not exist: {path}")
             proxy_urls.extend(parse_foxyproxy_file(path, logger))
+    if mode in (ROUTING_MODE_FOXYPROXY_WARP, ROUTING_MODE_FOXYPROXY_ONLY) and (
+        not proxy_urls
+    ):
+        raise ConfigError(
+            "routing_mode %s requires at least one active FoxyProxy proxy" % mode
+        )
 
     for proxy_url in dict.fromkeys(proxy_urls):
         routes.append(Route(label=redact_proxy_url(proxy_url), proxy=proxy_url))
@@ -1743,7 +1975,7 @@ def collect_routes(
     # Check SOCKS5 support before any WARP helper is started, so a missing
     # socksio package fails fast with a clear message instead of after the
     # egress has been brought up for nothing.
-    warp_will_be_socks5 = bool(config["warp_enabled"]) and str(
+    warp_will_be_socks5 = warp_enabled and str(
         config["warp_socks5"]
     ).lower().startswith(("socks5://", "socks5h://"))
     if warp_will_be_socks5 or any(
@@ -1755,7 +1987,7 @@ def collect_routes(
                 'Install it with: python -m pip install "httpx[socks]"'
             )
 
-    if config["warp_enabled"]:
+    if warp_enabled:
         # Bring the WARP egress up (register, profile, helper) and verify its
         # exit before it joins the pool; failures raise WarpError and fail
         # closed, because a warp=off route defeats the purpose of the mode.
@@ -1767,7 +1999,8 @@ def collect_routes(
 
     if not routes:
         raise ConfigError(
-            "No routes available: enable use_native_ip or provide FoxyProxy configurations"
+            "No routes available: use routing_mode, enable use_native_ip or "
+            "provide FoxyProxy configurations"
         )
     if any(route.proxy and route.proxy.startswith("socks5://") for route in routes):
         if importlib.util.find_spec("socksio") is None:
@@ -1795,6 +2028,10 @@ class WarpError(Exception):
     """Raised when the WARP egress cannot be established."""
 
 
+class WarpRotationUnavailable(WarpError):
+    """Raised when no further WARP exit rotation can be attempted."""
+
+
 def _x25519_clamp(private_key: bytes) -> bytes:
     """Clamp a Curve25519 private key per the X25519 specification."""
     clamped = bytearray(private_key)
@@ -1809,7 +2046,7 @@ def _x25519(private_key: bytes, u_coordinate: bytes) -> bytes:
 
     Pure Python so the one-time WARP registration needs no crypto dependency;
     the ladder is the standard RFC 7748 reference construction, the same shape
-    the dependency-free wgcf-style profile generators use.
+    dependency-free Curve25519 implementations use.
     """
     prime = 2**255 - 19
     a24 = 121665
@@ -1835,8 +2072,7 @@ def _x25519(private_key: bytes, u_coordinate: bytes) -> bytes:
         cb = (c * b) % prime
         x_3 = (da + cb) % prime
         x_3 = (x_3 * x_3) % prime
-        z_3 = (x_1 * ((da - cb) % prime)) % prime
-        z_3 = (z_3 * z_3) % prime
+        z_3 = (x_1 * (((da - cb) % prime) ** 2 % prime)) % prime
         x_2 = (aa * bb) % prime
         z_2 = (e * ((aa + a24 * e) % prime)) % prime
     if swap:
@@ -1883,14 +2119,26 @@ def _warp_retry_after(header_value: Optional[str]) -> float:
     return max(WARP_RATE_LIMIT_PAUSE, min(wait, WARP_RATE_LIMIT_MAX))
 
 
+def _warp_account_key_matches(account: dict[str, Any]) -> bool:
+    """True when the saved private key derives the saved registered public key."""
+    try:
+        private_key = base64.b64decode(str(account["private_key"]))
+        public_key = base64.b64decode(str(account["public_key"]))
+    except Exception:
+        return False
+    if len(private_key) != 32 or len(public_key) != 32:
+        return False
+    derived = _x25519(private_key, (9).to_bytes(32, "little"))
+    return hmac.compare_digest(derived, public_key)
+
+
 def register_warp_account(state_path: Path, logger: RelayLogger) -> dict[str, Any]:
     """Register a WARP device (or reuse a saved one) and return its details.
 
     The saved JSON keeps the device id, token and the WireGuard material, so
     restarting the relay never burns a second registration: Cloudflare rate
-    limits device creation with 429 + Retry-After, handled here the same way
-    opencode2api internal/warp/registrar.go handles it. Delete the state file
-    to force a fresh registration.
+    limits device creation with 429 + Retry-After, handled here with bounded
+    retries. Delete the state file to force a fresh registration.
     """
     if state_path.exists():
         try:
@@ -1903,16 +2151,29 @@ def register_warp_account(state_path: Path, logger: RelayLogger) -> dict[str, An
             "id",
             "token",
             "private_key",
+            "public_key",
             "address_v4",
             "peer_public_key",
             "endpoint",
         )
         if isinstance(account, dict) and all(account.get(key) for key in required):
-            logger.info("Reusing WARP device %s from %s", account["id"], state_path)
-            return account
-        logger.warning(
-            "WARP state file %s is incomplete; registering a new device", state_path
-        )
+            if _warp_account_key_matches(account):
+                logger.info(
+                    "Reusing WARP device %s from %s", account["id"], state_path
+                )
+                return account
+            logger.warning(
+                "WARP state file %s stores a public key that does not match its "
+                "private key (created by the broken legacy X25519 ladder); "
+                "registering a new device",
+                state_path,
+            )
+        else:
+            logger.warning(
+                "WARP state file %s is incomplete or from an older version; "
+                "registering a new device",
+                state_path,
+            )
 
     last_error: Optional[str] = None
     for attempt in range(1, WARP_REGISTRATION_ATTEMPTS + 1):
@@ -1964,18 +2225,19 @@ def register_warp_account(state_path: Path, logger: RelayLogger) -> dict[str, An
                 "token": token,
                 "license": str(created.get("account", {}).get("license", "")),
                 "private_key": base64.b64encode(private_key).decode("ascii"),
+                "public_key": base64.b64encode(public_key).decode("ascii"),
                 "address_v4": interface["addresses"]["v4"],
                 "address_v6": interface["addresses"].get("v6", ""),
                 "peer_public_key": peer["public_key"],
                 "endpoint": peer["endpoint"]["host"],
-                # The 3 reserved WireGuard header bytes Cloudflare expects in
-                # every packet are derived from this device field (base64).
+                # Kept for compatibility with older state files; the tunnel
+                # itself sends standard zero reserved bytes.
                 "client_id": str(device.get("config", {}).get("client_id", "")),
             }
         except (KeyError, IndexError, TypeError) as exc:
             raise WarpError(f"unexpected WARP device config shape: {exc}") from exc
 
-        # Enable WARP for the device, the same PATCH opencode2api sends.
+        # Enable WARP for the device.
         enabled = _warp_api_request(
             "PATCH", f"/reg/{device_id}", {"warp_enabled": True}, token=token
         )
@@ -2010,11 +2272,10 @@ def register_warp_account(state_path: Path, logger: RelayLogger) -> dict[str, An
 
 
 def write_warp_config(account: dict[str, Any], config_path: Path) -> None:
-    """Write a wgcf-style WireGuard profile for the WARP device.
+    """Write a standard WireGuard profile for the WARP device.
 
-    The profile is consumable by wg-quick, wireproxy, warp2s5 and every other
-    WireGuard runtime, and carries the MTU 1280 WARP profiles are known to
-    need.
+    The profile is consumable by WireGuard runtimes and carries the MTU 1280
+    WARP profiles are known to need.
     """
     address = f"{account['address_v4']}/32"
     if account.get("address_v6"):
@@ -2076,8 +2337,7 @@ def verify_warp_exit(
 # ---------------------------------------------------------------------------
 # In-process WARP egress: WireGuard client + userspace TCP/IP + SOCKS5.
 #
-# Adapted from mpmp666/warp2s5 (https://github.com/mpmp666/warp2s5), a
-# pure-Python Cloudflare WARP client that exposes a SOCKS5 proxy from a
+# A pure-Python Cloudflare WARP client that exposes a SOCKS5 proxy from a
 # userspace WireGuard tunnel and a userspace IPv4/TCP stack - no root, no
 # TUN device, no external binary.  Reduced to what the relay's single WARP
 # exit needs: IPv4 TCP only (DNS is resolved on the host; the egress IP the
@@ -2107,7 +2367,7 @@ class _WarpLogger:
 
 
 # WireGuard protocol constants (Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s), the
-# same values the WireGuard whitepaper and wireguard-go use.
+# standard values defined by the WireGuard protocol.
 WG_CONSTRUCTION = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
 WG_IDENTIFIER = b"WireGuard v1 zx2c4 Jason@zx2c4.com"
 WG_LABEL_MAC1 = b"mac1----"
@@ -2155,7 +2415,7 @@ def _wg_kdf(key: bytes, data: bytes, count: int) -> list[bytes]:
 
 
 def _wg_tai64n_now() -> bytes:
-    """12-byte TAI64N timestamp, exactly like wireguard-go's tai64n.Now()."""
+    """12-byte TAI64N timestamp used by WireGuard handshakes.""",
     now = time.time()
     seconds = int(now)
     nanos = int((now - seconds) * 1_000_000_000)
@@ -2245,9 +2505,9 @@ class _WarpKeypair:
         # AEAD nonce: 4 zero bytes followed by the little-endian counter.
         # The order matters: the WireGuard spec composes the ChaCha20Poly1305
         # nonce from "32 bits of zeros followed by the 64-bit little-endian
-        # value of counter" (wireguard.com/protocol), and wireguard-go writes
-        # the counter into nonce[4:] of a zeroed 12-byte nonce (device/send.go
-        # RoutineEncryption).  With the counter first every transport packet
+        # value of counter" (wireguard.com/protocol). The counter goes into
+        # nonce[4:] of a zeroed 12-byte nonce. With the counter first every
+        # transport packet
         # was encrypted under a nonce the endpoint never accepts: the
         # handshake itself still completes (its AEAD calls all use the
         # all-zero counter-0 nonce, which is identical under either order),
@@ -2272,8 +2532,7 @@ class _WarpKeypair:
         if not self.replay.check(counter):
             return None
         # Same nonce composition as encrypt(): 4 zero bytes, then the LE64
-        # counter (WireGuard spec; wireguard-go receive path writes the
-        # counter into nonce[4:] of a zeroed 12-byte nonce).
+        # counter in nonce[4:] of a zeroed 12-byte nonce.
         nonce = b"\x00\x00\x00\x00" + struct.pack("<Q", counter)
         try:
             payload = self.recv.decrypt(nonce, packet[WG_TRANSPORT_HEADER:], b"")
@@ -2318,9 +2577,12 @@ def _wg_handshake_initiation(
     )
     handshake_hash = _wg_hash(handshake_hash, encrypted_timestamp)
 
+    # Handshake messages start with the 32-bit little-endian type word
+    # ([type, 0, 0, 0]); the client_id reserved bytes belong to the transport
+    # header only.  Putting non-zero bytes after the type byte made the
+    # endpoint see a bogus type word and drop every initiation silently.
     message = (
-        bytes((WG_MSG_INITIATION,))
-        + reserved
+        struct.pack("<I", WG_MSG_INITIATION)
         + struct.pack("<I", local_index)
         + ephemeral_public
         + encrypted_static
@@ -2351,7 +2613,7 @@ class WireGuardTunnel:
     endpoint listens on UDP 2408 plus a handful of alternates); transport
     data goes to the endpoint that actually answered.  Keepalives, rekeying,
     session expiry and handshake retries follow the WireGuard protocol
-    timers, the same way wireguard-go and warp2s5 run them.
+    timers.
     """
 
     def __init__(
@@ -2379,10 +2641,9 @@ class WireGuardTunnel:
 
         # One UDP socket per address family; handshake initiations race
         # every endpoint on its matching socket and transport data goes to
-        # the endpoint that actually answered.  Both proven reference
-        # implementations keep such a family pair (warp2s5's _Path objects,
-        # opencode2api's simpleBind with the IPv4 socket beside the IPv6
-        # one), so a network that only passes one family still handshakes.
+        # the endpoint that actually answered. Keeping one socket per
+        # available family lets a network that only passes one family still
+        # handshake.
         self._transports: dict[int, asyncio.DatagramTransport] = {}
         self._active: Optional[tuple] = None
         self._pending_chain_key: Optional[bytes] = None
@@ -2398,6 +2659,10 @@ class WireGuardTunnel:
         self._timer_task: Optional[asyncio.Task] = None
         self._closed = False
         self.handshakes = 0
+        # Set when a full handshake retry window expired without an answer.
+        # The WARP manager treats this as a dead registration and re-registers
+        # the device instead of waiting on an endpoint that silently drops it.
+        self.handshake_failed = False
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -2425,7 +2690,7 @@ class WireGuardTunnel:
             self._timer_task.cancel()
             try:
                 await self._timer_task
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 pass
         for transport in self._transports.values():
             transport.close()
@@ -2523,6 +2788,7 @@ class WireGuardTunnel:
         self._active = (str(addr[0]), int(addr[1]))
         self._pending_ephemeral = None
         self._attempts = 0
+        self.handshake_failed = False
         self.handshakes += 1
         self.log.info(
             "WARP handshake complete via %s - session index %d",
@@ -2619,6 +2885,7 @@ class WireGuardTunnel:
                             )
                             self._pending_ephemeral = None
                             self._attempts = 0
+                            self.handshake_failed = True
                         else:
                             self._initiate_handshake()
                 elif keypair is None or keypair.needs_rekey():
@@ -2645,11 +2912,12 @@ class WireGuardTunnel:
 
 
 # ---------------------------------------------------------------------------
-# Raw IPv4 / TCP packet helpers (userspace, no sockets involved).
+# Raw IPv4/IPv6 / TCP packet helpers (userspace, no sockets involved).
 # ---------------------------------------------------------------------------
 
 IPPROTO_ICMP = 1
 IPPROTO_TCP = 6
+IPPROTO_ICMPV6 = 58
 
 TCP_FIN = 0x01
 TCP_SYN = 0x02
@@ -2661,8 +2929,13 @@ TCP_OPT_MSS = 2
 TCP_OPT_WINDOW_SCALE = 3
 
 IPV4_HEADER_LEN = 20
+IPV6_HEADER_LEN = 40
 TCP_HEADER_LEN = 20
 SEQ_MASK = 0xFFFFFFFF
+NAT64_PREFIX = "64:ff9b::"
+IPV6_FRAGMENT_TIMEOUT = 30.0
+IPV6_MAX_FRAGMENT_DATAGRAMS = 32
+IPV6_MAX_REASSEMBLED = 65535
 
 
 def _ip_checksum(data: bytes) -> int:
@@ -2707,6 +2980,88 @@ def ipv4_parse(pkt: bytes) -> Optional[tuple]:
     if total_len > len(pkt):
         total_len = len(pkt)
     return pkt[12:16], pkt[16:20], pkt[9], pkt[ihl:total_len]
+
+
+def ipv6_pack(src: bytes, dst: bytes, proto: int, payload: bytes) -> bytes:
+    """Build an IPv6 packet (hop limit 64, no extension headers)."""
+    header = struct.pack(
+        "!IHBB16s16s",
+        0x60000000,
+        len(payload),
+        proto,
+        64,
+        src,
+        dst,
+    )
+    return header + payload
+
+
+def ipv6_parse_full(pkt: bytes) -> Optional[tuple]:
+    """Parse an IPv6 packet and walk its extension header chain.
+
+    Returns ``(src, dst, proto, payload, fragment)``.  ``fragment`` is None
+    for an unfragmented packet or a Fragment header with offset zero and the
+    M flag clear (the atomic fragment NAT64 emits for IPv4 packets without
+    DF).  A real fragment returns ``(identification, offset_bytes, more)`` and
+    ``payload`` is the fragment body after the Fragment header.
+    """
+    if len(pkt) < IPV6_HEADER_LEN or pkt[0] >> 4 != 6:
+        return None
+    payload_len = struct.unpack_from("!H", pkt, 4)[0]
+    end = min(len(pkt), IPV6_HEADER_LEN + payload_len)
+    src = pkt[8:24]
+    dst = pkt[24:40]
+    next_header = pkt[6]
+    offset = IPV6_HEADER_LEN
+    # Hop-by-Hop, Routing, Destination Options, Mobility, HIP and Shim6 all
+    # use the generic (Hdr Ext Len + 1) * 8 length encoding.
+    generic_ext = (0, 43, 60, 135, 139, 140)
+    while True:
+        if next_header in generic_ext:
+            if offset + 2 > end:
+                return None
+            ext_len = (pkt[offset + 1] + 1) * 8
+            if offset + ext_len > end:
+                return None
+            next_header = pkt[offset]
+            offset += ext_len
+            continue
+        if next_header == 51:  # Authentication Header
+            if offset + 2 > end:
+                return None
+            ext_len = (pkt[offset + 1] + 2) * 4
+            if ext_len < 8 or offset + ext_len > end:
+                return None
+            next_header = pkt[offset]
+            offset += ext_len
+            continue
+        if next_header == 44:  # Fragment Header
+            if offset + 8 > end:
+                return None
+            frag_next = pkt[offset]
+            field = struct.unpack_from("!H", pkt, offset + 2)[0]
+            ident = struct.unpack_from("!I", pkt, offset + 4)[0]
+            frag_offset = (field >> 3) * 8
+            more = bool(field & 1)
+            offset += 8
+            if frag_offset == 0 and not more:
+                next_header = frag_next
+                continue
+            return src, dst, frag_next, pkt[offset:end], (ident, frag_offset, more)
+        break
+    return src, dst, next_header, pkt[offset:end], None
+
+
+def ipv6_parse(pkt: bytes) -> Optional[tuple]:
+    """Parse an IPv6 packet; returns ``(src, dst, proto, payload)`` or None.
+
+    Atomic fragment headers are skipped; a genuinely fragmented packet returns
+    None here because its upper-layer payload is incomplete.
+    """
+    parsed = ipv6_parse_full(pkt)
+    if parsed is None or parsed[4] is not None:
+        return None
+    return parsed[:4]
 
 
 class TcpSegment(NamedTuple):
@@ -2768,7 +3123,18 @@ def tcp_pack(
         0,
     )
     segment = header + options + payload
-    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, IPPROTO_TCP, len(segment))
+    if len(src_ip) == 16 and len(dst_ip) == 16:
+        pseudo = (
+            src_ip
+            + dst_ip
+            + struct.pack("!I", len(segment))
+            + b"\x00\x00\x00"
+            + bytes((IPPROTO_TCP,))
+        )
+    elif len(src_ip) == 4 and len(dst_ip) == 4:
+        pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, IPPROTO_TCP, len(segment))
+    else:
+        raise ValueError("TCP source and destination addresses must match family")
     csum = _ip_checksum(pseudo + segment)
     return segment[:16] + struct.pack("!H", csum) + segment[18:]
 
@@ -2816,10 +3182,23 @@ def bytes_to_ipv4(addr: bytes) -> str:
     return ".".join(str(byte) for byte in addr)
 
 
+def ipv6_to_bytes(addr: str) -> bytes:
+    return ipaddress.IPv6Address(addr).packed
+
+
+def bytes_to_ipv6(addr: bytes) -> str:
+    return ipaddress.IPv6Address(addr).compressed
+
+
+def nat64_map_ipv4(addr: str) -> str:
+    """Map an IPv4 literal into the RFC 6052 well-known NAT64 prefix."""
+    return ipaddress.IPv6Address(NAT64_PREFIX + addr).compressed
+
+
 # ---------------------------------------------------------------------------
 # Userspace client TCP over the tunnel: handshake, sliding send window,
 # congestion window, retransmission, out-of-order reassembly, zero window
-# probing and half close, driven from one asyncio timer (warp2s5 ipstack).
+# probing and half close, driven from one asyncio timer.
 # ---------------------------------------------------------------------------
 
 TCP_TIMER_INTERVAL = 0.02
@@ -2878,8 +3257,13 @@ class TcpConnection:
         self, stack: "WarpIPStack", dst_ip: str, dst_port: int, src_port: int
     ) -> None:
         self.stack = stack
-        self.dst_ip = dst_ip
-        self.dst_ip_b = ipv4_to_bytes(dst_ip)
+        self.ipv6 = ":" in dst_ip
+        if self.ipv6:
+            self.dst_ip_b = ipv6_to_bytes(dst_ip)
+            self.dst_ip = bytes_to_ipv6(self.dst_ip_b)
+        else:
+            self.dst_ip_b = ipv4_to_bytes(dst_ip)
+            self.dst_ip = dst_ip
         self.dst_port = dst_port
         self.src_port = src_port
 
@@ -2924,6 +3308,12 @@ class TcpConnection:
         return (self.dst_ip, self.dst_port, self.src_port)
 
     @property
+    def _local_ip_bytes(self) -> bytes:
+        if self.ipv6:
+            return self.stack.local_ipv6_bytes
+        return self.stack.local_ip_bytes
+
+    @property
     def closed(self) -> bool:
         return self.state == TCP_CLOSED
 
@@ -2957,7 +3347,7 @@ class TcpConnection:
             self.rcv_nxt,
             flags,
             window,
-            self.stack.local_ip_bytes,
+            self._local_ip_bytes,
             self.dst_ip_b,
             payload,
             options,
@@ -2980,7 +3370,7 @@ class TcpConnection:
             self.rcv_nxt,
             record.flags,
             self._advertised_window(),
-            self.stack.local_ip_bytes,
+            self._local_ip_bytes,
             self.dst_ip_b,
             record.payload,
         )
@@ -3310,22 +3700,36 @@ class TcpConnection:
 
 
 class WarpIPStack:
-    """Minimal userspace IPv4/TCP endpoint on top of the WARP tunnel."""
+    """Minimal userspace IPv4/IPv6 TCP endpoint on top of the WARP tunnel.
+
+    With ``nat64`` enabled, IPv4 destinations are sent to the RFC 6052
+    well-known NAT64 prefix over the tunnel's own IPv6 address.  This keeps
+    WARP egress on the per-device IPv6 address instead of the shared IPv4
+    NAT address.
+    """
 
     def __init__(
         self,
         tunnel: WireGuardTunnel,
         local_ip: str,
         *,
+        local_ipv6: Optional[str] = None,
+        nat64: bool = False,
         mtu: int = 1280,
         logger: Optional[_WarpLogger] = None,
     ) -> None:
+        if nat64 and not local_ipv6:
+            raise ValueError("NAT64 requires a local IPv6 address")
         self.tunnel = tunnel
         self.local_ip = local_ip
         self.local_ip_bytes = ipv4_to_bytes(local_ip)
+        self.local_ipv6 = local_ipv6
+        self.local_ipv6_bytes = ipv6_to_bytes(local_ipv6) if local_ipv6 else None
+        self.nat64 = nat64
         self.mtu = mtu
-        self.mss = mtu - 40
+        self.mss = mtu - (60 if local_ipv6 else 40)
         self.tcp: dict = {}
+        self._ipv6_fragments: dict = {}
         self._port_counter = 20000 + (os.getpid() % 20000)
         self._timer_task: Optional[asyncio.Task] = None
         self._closed = False
@@ -3341,7 +3745,7 @@ class WarpIPStack:
             self._timer_task.cancel()
             try:
                 await self._timer_task
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 pass
         for conn in list(self.tcp.values()):
             conn.abort()
@@ -3369,11 +3773,106 @@ class WarpIPStack:
         self.tcp.pop(conn.key, None)
 
     def _send_tcp(self, dst_ip: bytes, segment: bytes) -> None:
-        packet = ipv4_pack(self.local_ip_bytes, dst_ip, IPPROTO_TCP, segment)
+        if len(dst_ip) == 16:
+            if self.local_ipv6_bytes is None:
+                raise RuntimeError("IPv6 packet requires a local IPv6 address")
+            packet = ipv6_pack(self.local_ipv6_bytes, dst_ip, IPPROTO_TCP, segment)
+        else:
+            packet = ipv4_pack(self.local_ip_bytes, dst_ip, IPPROTO_TCP, segment)
+        if len(packet) > self.mtu:
+            self.log.debug(
+                "dropping oversized TCP packet: %d bytes exceeds MTU %d",
+                len(packet),
+                self.mtu,
+            )
+            return
         self.tunnel.send_ip(packet)
+
+    # ------------------------------------------------------- IPv6 reassembly
+    def _prune_ipv6_fragments(self, now: Optional[float] = None) -> None:
+        if now is None:
+            now = time.monotonic()
+        for key, entry in list(self._ipv6_fragments.items()):
+            if now - entry["updated"] > IPV6_FRAGMENT_TIMEOUT:
+                self._ipv6_fragments.pop(key, None)
+
+    def _reassemble_ipv6(
+        self,
+        src: bytes,
+        dst: bytes,
+        proto: int,
+        payload: bytes,
+        fragment: tuple,
+    ) -> Optional[bytes]:
+        """Collect IPv6 fragments by (src, dst, proto, identification)."""
+        ident, offset, more = fragment
+        if not payload or (more and len(payload) % 8):
+            return None
+        if offset + len(payload) > IPV6_MAX_REASSEMBLED:
+            return None
+        key = (src, dst, proto, ident)
+        now = time.monotonic()
+        self._prune_ipv6_fragments(now)
+        entry = self._ipv6_fragments.get(key)
+        if entry is None:
+            if len(self._ipv6_fragments) >= IPV6_MAX_FRAGMENT_DATAGRAMS:
+                return None
+            entry = {"parts": {}, "total": None, "updated": now}
+            self._ipv6_fragments[key] = entry
+        parts = entry["parts"]
+        finish = offset + len(payload)
+        for existing_start, existing in parts.items():
+            existing_end = existing_start + len(existing)
+            if offset < existing_end and existing_start < finish:
+                # RFC 8200 requires dropping datagrams with overlapping parts.
+                self._ipv6_fragments.pop(key, None)
+                return None
+        parts[offset] = payload
+        entry["updated"] = now
+        if not more:
+            if entry["total"] is not None and entry["total"] != finish:
+                self._ipv6_fragments.pop(key, None)
+                return None
+            entry["total"] = finish
+        total = entry["total"]
+        if total is None:
+            return None
+        for part_start, part in parts.items():
+            if part_start + len(part) > total:
+                self._ipv6_fragments.pop(key, None)
+                return None
+        collected = bytearray()
+        position = 0
+        while position < total:
+            part = parts.get(position)
+            if part is None:
+                return None
+            collected.extend(part)
+            position += len(part)
+        self._ipv6_fragments.pop(key, None)
+        return bytes(collected)
 
     # -------------------------------------------------------------- inbound
     def _on_ip(self, raw: bytes) -> None:
+        if not raw:
+            return
+        version = raw[0] >> 4
+        if version == 6:
+            parsed6 = ipv6_parse_full(raw)
+            if parsed6 is None:
+                return
+            src6, dst6, proto6, payload6, fragment = parsed6
+            if fragment is not None:
+                payload6 = self._reassemble_ipv6(src6, dst6, proto6, payload6, fragment)
+                if payload6 is None:
+                    return
+            if proto6 == IPPROTO_TCP:
+                self._on_tcp(src6, payload6)
+            elif proto6 == IPPROTO_ICMPV6:
+                self._on_icmpv6(payload6)
+            return
+        if version != 4:
+            return
         parsed = ipv4_parse(raw)
         if parsed is None:
             return
@@ -3387,11 +3886,15 @@ class WarpIPStack:
         seg = tcp_parse(payload)
         if seg is None:
             return
-        src_ip = bytes_to_ipv4(src)
+        ipv6 = len(src) == 16
+        src_ip = bytes_to_ipv6(src) if ipv6 else bytes_to_ipv4(src)
         conn = self.tcp.get((src_ip, seg.sport, seg.dport))
         if conn is None:
             # nothing listening: tell the peer to go away
             if not seg.flags & TCP_RST:
+                local_ip = self.local_ipv6_bytes if ipv6 else self.local_ip_bytes
+                if local_ip is None:
+                    return
                 reset = tcp_pack(
                     seg.dport,
                     seg.sport,
@@ -3400,7 +3903,7 @@ class WarpIPStack:
                     & SEQ_MASK,
                     TCP_RST | (TCP_ACK if seg.flags & TCP_ACK else 0),
                     0,
-                    self.local_ip_bytes,
+                    local_ip,
                     src,
                 )
                 self._send_tcp(src, reset)
@@ -3424,10 +3927,36 @@ class WarpIPStack:
         if conn is not None:
             conn._on_icmp_unreachable()
 
+    def _on_icmpv6(self, payload: bytes) -> None:
+        # ICMPv6 destination unreachable: fail the matching TCP connection fast
+        if len(payload) < 8 + IPV6_HEADER_LEN + 8 or payload[0] != 1:
+            return
+        inner = ipv6_parse(payload[8:])
+        if inner is None or inner[2] != IPPROTO_TCP:
+            return
+        seg = tcp_parse(inner[3])
+        if seg is None:
+            return
+        conn = self.tcp.get((bytes_to_ipv6(inner[1]), seg.dport, seg.sport))
+        if conn is not None:
+            conn._on_icmp_unreachable()
+
     # ------------------------------------------------------------- outbound
     async def tcp_connect(self, ip: str, port: int, timeout: float = 10.0) -> TcpConnection:
         if self._closed:
             raise RuntimeError("stack is closed")
+        try:
+            address = ipaddress.ip_address(ip)
+        except ValueError as exc:
+            raise ValueError(f"invalid destination address: {ip}") from exc
+        if address.version == 4 and self.nat64:
+            ip = nat64_map_ipv4(str(address))
+            ipv6 = True
+        else:
+            ip = str(address)
+            ipv6 = address.version == 6
+        if ipv6 and self.local_ipv6_bytes is None:
+            raise RuntimeError("IPv6 destination requires a local IPv6 address")
         conn = TcpConnection(self, ip, port, self._next_port())
         self.tcp[conn.key] = conn
         try:
@@ -3449,6 +3978,7 @@ class WarpIPStack:
                         conn._on_timer(now)
                     except Exception:
                         self.log.debug("connection timer failed")
+                self._prune_ipv6_fragments(now)
         except asyncio.CancelledError:
             pass
 
@@ -3476,6 +4006,7 @@ class Socks5Server:
         self.connect_timeout = connect_timeout
         self.log = logger or _WarpLogger(RelayLogger(False))
         self._server: Optional[asyncio.AbstractServer] = None
+        self._client_tasks: set = set()
         self.active = 0
         self.total = 0
 
@@ -3488,11 +4019,19 @@ class Socks5Server:
             self._server.close()
             try:
                 await self._server.wait_closed()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 pass
             self._server = None
+        tasks = list(self._client_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        current = asyncio.current_task()
+        if current is not None:
+            self._client_tasks.add(current)
         connection: Optional[TcpConnection] = None
         target = "?"
         try:
@@ -3510,6 +4049,8 @@ class Socks5Server:
             elif atyp == 0x03:
                 length = (await reader.readexactly(1))[0]
                 host = (await reader.readexactly(length)).decode("utf-8", "replace")
+            elif atyp == 0x04:
+                host = bytes_to_ipv6(await reader.readexactly(16))
             else:
                 await self._reply(writer, 0x08)
                 return
@@ -3519,23 +4060,26 @@ class Socks5Server:
                 await self._reply(writer, 0x07)
                 return
 
-            address = await self._resolve(host)
-            if address is None:
+            addresses = await self._resolve_all(host)
+            if not addresses:
                 await self._reply(writer, 0x04)
                 return
-            try:
-                connection = await self.stack.tcp_connect(
-                    address, port, timeout=self.connect_timeout
-                )
-            except TimeoutError:
-                await self._reply(writer, 0x06)
-                return
-            except (ConnectionRefusedError, ConnectionResetError):
-                await self._reply(writer, 0x05)
-                return
-            except (OSError, ConnectionError):
-                self.log.debug("CONNECT %s failed", target)
-                await self._reply(writer, 0x03)
+            failure_code = 0x03
+            for address in addresses:
+                try:
+                    connection = await self.stack.tcp_connect(
+                        address, port, timeout=self.connect_timeout
+                    )
+                    break
+                except TimeoutError:
+                    failure_code = 0x06
+                except (ConnectionRefusedError, ConnectionResetError):
+                    failure_code = 0x05
+                except (OSError, ConnectionError):
+                    failure_code = 0x03
+                    self.log.debug("CONNECT %s failed via %s", target, address)
+            if connection is None:
+                await self._reply(writer, failure_code)
                 return
 
             await self._reply(writer, 0x00)
@@ -3548,6 +4092,8 @@ class Socks5Server:
         except Exception as exc:
             self.log.debug("unexpected SOCKS5 error for %s: %s", target, exc)
         finally:
+            if current is not None:
+                self._client_tasks.discard(current)
             if connection is not None:
                 connection.abort()
                 self.active = max(0, self.active - 1)
@@ -3557,23 +4103,44 @@ class Socks5Server:
             except Exception:
                 pass
 
-    async def _resolve(self, host: str) -> Optional[str]:
+    async def _resolve_all(self, host: str) -> list:
         try:
             ipaddress.ip_address(host)
         except ValueError:
             pass
         else:
-            return host
+            return [host]
         loop = asyncio.get_running_loop()
-        try:
-            infos = await loop.getaddrinfo(
-                host, None, family=socket.AF_INET, type=socket.SOCK_STREAM
-            )
-        except OSError:
-            return None
-        if not infos:
-            return None
-        return str(infos[0][4][0])
+        has_ipv4 = getattr(self.stack, "local_ip_bytes", None) is not None
+        has_ipv6 = getattr(self.stack, "local_ipv6_bytes", None) is not None
+        if has_ipv4 and has_ipv6:
+            # Real AAAA records use the tunnel's own IPv6 egress first; A-only
+            # destinations fall through to the IPv4 candidate (which the stack
+            # maps onto NAT64 when enabled).
+            families = (socket.AF_INET6, socket.AF_INET)
+        elif has_ipv4:
+            families = (socket.AF_INET,)
+        else:
+            families = (socket.AF_INET6,)
+        addresses: list = []
+        seen = set()
+        for family in families:
+            try:
+                infos = await loop.getaddrinfo(
+                    host, None, family=family, type=socket.SOCK_STREAM
+                )
+            except OSError:
+                continue
+            for info in infos:
+                address = str(info[4][0])
+                if address not in seen:
+                    seen.add(address)
+                    addresses.append(address)
+        return addresses
+
+    async def _resolve(self, host: str) -> Optional[str]:
+        addresses = await self._resolve_all(host)
+        return addresses[0] if addresses else None
 
     @staticmethod
     async def _reply(writer: asyncio.StreamWriter, code: int) -> None:
@@ -3609,16 +4176,13 @@ class Socks5Server:
 
         tasks = [asyncio.create_task(upstream()), asyncio.create_task(downstream())]
         try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            for task in list(done) + list(pending):
-                try:
-                    task.exception()
-                except Exception:
-                    pass
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             connection.abort()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -3647,11 +4211,8 @@ def resolve_warp_endpoints(endpoint: str) -> list:
     """Turn the device endpoint into (ip, port) candidates to race.
 
     Candidates are resolved over BOTH address families and the IPv6 anycast
-    endpoints go first, the way warp2s5 (which measured the IPv6 WARP
-    endpoints as the more stable ones and orders its candidates
-    accordingly) and opencode2api (preferIPv6Endpoints in
-    internal/warp/exit.go plus the fallbackEndpoints list in
-    internal/warp/registrar.go) build theirs: a network that filters
+    endpoints go first because IPv6 WARP endpoints tend to be more stable:
+    a network that filters
     outbound UDP to Cloudflare's IPv4 WARP ranges usually still answers the
     IPv6 candidates, which is exactly the "handshake gave up after N
     attempt(s)" case the previous IPv4-only candidate set could never
@@ -3687,7 +4248,7 @@ def resolve_warp_endpoints(endpoint: str) -> list:
                     v4_addresses.append(address)
 
     # IPv6 first, then IPv4; two anycast addresses per family bound the
-    # per-attempt traffic the way opencode2api bounds its candidate list.
+    # per-attempt traffic.
     addresses = v6_addresses[:2] + v4_addresses[:2]
     if not addresses:
         addresses = [host]
@@ -3698,9 +4259,9 @@ def resolve_warp_endpoints(endpoint: str) -> list:
             ports.append(port)
 
     endpoints: list = []
-    # Port-major order, the way warp2s5 orders its scan candidates: every
-    # resolved address (IPv6 first, then IPv4) on the first port, then every
-    # address on the next, so a filter that passes one port on any anycast
+    # Port-major order: every resolved address (IPv6 first, then IPv4) on the
+    # first port, then every address on the next, so a filter that passes one
+    # port on any anycast
     # address still answers.
     for port in ports:
         for address in addresses:
@@ -3793,6 +4354,11 @@ class BuiltinWarpProxy:
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def handshake_failed(self) -> bool:
+        tunnel = self._tunnel
+        return bool(tunnel is not None and tunnel.handshake_failed)
+
     def start(self) -> None:
         self._thread = threading.Thread(
             target=self._run, name="exa-warp-builtin", daemon=True
@@ -3812,7 +4378,7 @@ class BuiltinWarpProxy:
                 result = closer.stop()
                 if asyncio.iscoroutine(result):
                     await result
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 pass
 
     def _run(self) -> None:
@@ -3835,7 +4401,7 @@ class BuiltinWarpProxy:
                 loop.run_until_complete(
                     self._shutdown_components(tunnel, stack, socks5)
                 )
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 pass
         finally:
             try:
@@ -3846,12 +4412,12 @@ class BuiltinWarpProxy:
     async def _bootstrap(self) -> None:
         private_key = base64.b64decode(str(self.account["private_key"]))
         peer_public_key = base64.b64decode(str(self.account["peer_public_key"]))
-        reserved = warp_reserved_from_client_id(str(self.account.get("client_id", "")))
-        if not reserved or reserved == b"\x00\x00\x00":
-            self.log.warning(
-                "WARP device has no usable client_id; sending zero reserved "
-                "header bytes (handshakes may be refused)"
-            )
+        # Leave the 3 reserved transport header bytes zero. Cloudflare's
+        # endpoint accepts that standard WireGuard header;
+        # filling them with the device client_id made the endpoint answer
+        # every transport packet with a malformed 16-byte reply instead of
+        # carrying the TCP stream.
+        reserved = b"\x00\x00\x00"
         endpoints = resolve_warp_endpoints(str(self.account.get("endpoint", "")))
         if not endpoints:
             raise WarpError("cannot resolve any WARP endpoint address")
@@ -3863,8 +4429,30 @@ class BuiltinWarpProxy:
         tunnel = WireGuardTunnel(
             private_key, peer_public_key, reserved, endpoints, logger=self.log
         )
+        local_ipv6 = str(self.account.get("address_v6") or "").strip() or None
+        # Direct dual-stack egress: AAAA destinations use the device's own
+        # IPv6 address, A-only destinations use direct IPv4.  The optional
+        # WarpIPStack NAT64 mapping stays implemented, but this WARP exit's
+        # NAT64 return path was observed to deliver no response payload even
+        # when the server ACKed the request, so it must not be the default.
+        use_nat64 = False
+        if local_ipv6 is not None:
+            self.log.info(
+                "built-in WARP egress: direct IPv6 %s + direct IPv4 "
+                "(NAT64 disabled: WARP NAT64 return payload is unavailable)",
+                local_ipv6,
+            )
+        else:
+            self.log.warning(
+                "WARP account has no address_v6; falling back to shared IPv4 egress"
+            )
         stack = WarpIPStack(
-            tunnel, str(self.account["address_v4"]), mtu=self.mtu, logger=self.log
+            tunnel,
+            str(self.account["address_v4"]),
+            local_ipv6=local_ipv6,
+            nat64=use_nat64,
+            mtu=self.mtu,
+            logger=self.log,
         )
         socks5 = Socks5Server(
             stack,
@@ -3888,7 +4476,7 @@ class BuiltinWarpProxy:
             )
             try:
                 future.result(timeout=5.0)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 pass
             loop.call_soon_threadsafe(loop.stop)
         if self._thread is not None:
@@ -3899,11 +4487,13 @@ class BuiltinWarpProxy:
 class WarpManager:
     """Owns the WARP egress lifecycle: account, profile, helper, verification.
 
-    Mirrors the jobs opencode2api keeps in internal/warp (device registration,
-    exit verification, an exit pool) reduced to the single exit this relay
-    needs: register once, write a WireGuard profile, run the tunnel (the
+    Handles device registration, exit verification and rotation reduced to the
+    single active exit this relay needs: register once, write a WireGuard
+    profile, run the tunnel (the
     built-in pure-Python runtime by default, an external helper binary when
     warp_helper names one), and verify the exit before the route is trusted.
+    rotate_exit() replaces that single exit with a freshly registered device
+    when the upstream refuses the current WARP egress.
     """
 
     def __init__(self, config: dict[str, Any], logger: RelayLogger) -> None:
@@ -3911,17 +4501,37 @@ class WarpManager:
         self.logger = logger
         self._process: Optional[subprocess.Popen] = None
         self._builtin: Optional[BuiltinWarpProxy] = None
+        self._rotate_lock = threading.Lock()
+        self._rotations_used = 0
+        self._rotation_exhausted_logged = False
+        self._rotation_unsupported_logged = False
 
     @property
     def socks5_url(self) -> str:
         return str(self.config["warp_socks5"]).strip()
 
-    def ensure_ready(self) -> str:
+    @staticmethod
+    def _archive_stale_account(state_path: Path) -> None:
+        """Move an account whose handshake is silently dropped out of the way."""
+        try:
+            if state_path.exists():
+                stale = state_path.with_name(state_path.name + ".stale")
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+                state_path.replace(stale)
+        except OSError:
+            pass
+
+    def ensure_ready(self, allow_reregister: bool = True) -> str:
         """Bring the WARP egress up and return its SOCKS5 proxy URL.
 
         Fails closed: a WARP route that cannot prove warp=on is worse than no
         route, because the whole point of the mode is a Cloudflare-clean
-        egress.
+        egress.  Exit rotation passes allow_reregister=False so a failed
+        fresh tunnel raises immediately instead of silently registering a
+        second device outside the rotation budget.
         """
         socks5_url = self.socks5_url
         if (
@@ -3932,6 +4542,7 @@ class WarpManager:
             self._start_helper()
         timeout = float(self.config["warp_startup_timeout"])
         deadline = time.monotonic() + timeout
+        reregistered = False
         while True:
             if self._builtin is not None:
                 if self._builtin.error:
@@ -3942,6 +4553,29 @@ class WarpManager:
                     raise WarpError(
                         "built-in WARP tunnel thread exited unexpectedly"
                     )
+                if self._builtin.handshake_failed:
+                    if not allow_reregister or reregistered:
+                        raise WarpError(
+                            "a fresh WARP registration did not complete a "
+                            "handshake; check whether outbound UDP to "
+                            "Cloudflare is allowed and that warp_state_file "
+                            "can be written"
+                        )
+                    self.logger.warning(
+                        "saved WARP registration got no handshake response; "
+                        "re-registering the WARP device and restarting the "
+                        "built-in tunnel"
+                    )
+                    state_path = Path(
+                        str(self.config["warp_state_file"])
+                    ).expanduser()
+                    self._builtin.stop()
+                    self._builtin = None
+                    self._archive_stale_account(state_path)
+                    self._start_builtin()
+                    reregistered = True
+                    deadline = time.monotonic() + timeout
+                    continue
             ok, description = verify_warp_exit(
                 socks5_url, str(self.config["warp_verify_url"]), timeout=15.0
             )
@@ -3968,13 +4602,203 @@ class WarpManager:
             time.sleep(1.0)
 
     @staticmethod
+    def _restore_warp_state(
+        state_path: Path, backup_path: Path, old_state_text: Optional[str]
+    ) -> None:
+        """Put the previous WARP state back after a failed rotation."""
+        try:
+            if old_state_text is not None:
+                state_path.write_text(old_state_text, encoding="utf-8")
+                try:
+                    os.chmod(state_path, 0o600)
+                except OSError:
+                    pass
+            elif state_path.exists():
+                state_path.unlink()
+        except OSError:
+            if backup_path.exists():
+                try:
+                    backup_path.replace(state_path)
+                except OSError:
+                    pass
+        try:
+            if backup_path.exists():
+                backup_path.unlink()
+        except OSError:
+            pass
+
+    def _restore_previous_exit(
+        self,
+        state_path: Path,
+        backup_path: Path,
+        old_state_text: Optional[str],
+        old_account: Optional[dict[str, Any]],
+        config_path: Path,
+    ) -> None:
+        """Bring the previous WARP device back after a failed rotation."""
+        self._stop_tunnel(announce=False)
+        self._restore_warp_state(state_path, backup_path, old_state_text)
+        if old_account is None:
+            self.logger.error(
+                "cannot restore the previous WARP exit: its saved state was unreadable"
+            )
+            return
+        try:
+            write_warp_config(old_account, config_path)
+            if self._prefer_builtin(str(self.config["warp_helper"]).strip()):
+                self._start_builtin()
+            else:
+                self._start_helper()
+            self.ensure_ready(allow_reregister=False)
+        except Exception as exc:
+            self.logger.error(
+                "could not restore the previous WARP exit: %s: %s",
+                exc.__class__.__name__,
+                exc,
+            )
+
+    def rotate_exit(self) -> Optional[Route]:
+        """Replace the current WARP exit with a fresh anonymous device.
+
+        Reconnecting the same WARP device keeps its WARP IPv4 egress address;
+        a new anonymous registration (no Cloudflare account or login) yields a
+        new device and a new egress address, so fresh registration plus tunnel
+        restart is the only real exit rotation. Returns the replacement "warp"
+        route when the new exit is up and its trace reports warp=on. Returns
+        None when this rotation attempt failed transiently, leaving the
+        previous exit state restored in place so the caller can retry. Raises
+        WarpRotationUnavailable when rotation is disabled, unsupported, the
+        tunnel is not running, or a finite warp_rotation_attempts budget is
+        exhausted.
+        """
+        if not bool(self.config.get("warp_rotate", True)):
+            raise WarpRotationUnavailable("WARP exit rotation is disabled")
+        with self._rotate_lock:
+            if not bool(self.config["warp_spawn"]):
+                if not self._rotation_unsupported_logged:
+                    self._rotation_unsupported_logged = True
+                    self.logger.warning(
+                        "WARP exit rotation is unavailable with warp_spawn=false: "
+                        "the relay does not own the external tunnel and cannot "
+                        "restart it with a fresh device"
+                    )
+                raise WarpRotationUnavailable(
+                    "WARP exit rotation needs a relay-owned tunnel"
+                )
+            if self._builtin is None and self._process is None:
+                raise WarpRotationUnavailable("WARP tunnel is not running")
+            budget = int(self.config["warp_rotation_attempts"])
+            unlimited_budget = budget <= 0
+            if not unlimited_budget and self._rotations_used >= budget:
+                if not self._rotation_exhausted_logged:
+                    self._rotation_exhausted_logged = True
+                    self.logger.warning(
+                        "WARP rotation budget exhausted after %d fresh exit(s); "
+                        "keeping the current WARP exit. Set "
+                        "warp_rotation_attempts=0 for unlimited rotation.",
+                        budget,
+                    )
+                raise WarpRotationUnavailable(
+                    "WARP rotation budget of %d fresh exit(s) is exhausted"
+                    % budget
+                )
+            self._rotations_used += 1
+            step = self._rotations_used
+            step_label = str(step) if unlimited_budget else f"{step}/{budget}"
+            helper = str(self.config["warp_helper"]).strip()
+            builtin_mode = self._prefer_builtin(helper)
+            state_path = Path(str(self.config["warp_state_file"])).expanduser()
+            config_path = Path(str(self.config["warp_config_file"])).expanduser()
+            backup_path = state_path.with_name(state_path.name + ".rotate-backup")
+            old_state_text: Optional[str] = None
+            old_account: Optional[dict[str, Any]] = None
+            try:
+                if state_path.exists():
+                    old_state_text = state_path.read_text(encoding="utf-8")
+                    try:
+                        parsed = json.loads(old_state_text)
+                        if isinstance(parsed, dict):
+                            old_account = parsed
+                    except ValueError:
+                        old_account = None
+                    try:
+                        backup_path.unlink()
+                    except OSError:
+                        pass
+                    state_path.replace(backup_path)
+            except OSError as exc:
+                self.logger.warning(
+                    "WARP rotation failed: cannot preserve state file %s: %s",
+                    state_path,
+                    exc,
+                )
+                return None
+
+            self.logger.info(
+                "Rotating WARP exit %s: registering a fresh anonymous WARP "
+                "device (no Cloudflare account) for a new egress IP",
+                step_label,
+            )
+            try:
+                fresh_account = register_warp_account(state_path, self.logger)
+            except BaseException as exc:
+                self._restore_warp_state(state_path, backup_path, old_state_text)
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                self.logger.warning(
+                    "WARP rotation failed: fresh registration did not succeed: "
+                    "%s; keeping the current WARP exit",
+                    exc,
+                )
+                return None
+
+            try:
+                self._stop_tunnel(announce=False)
+                if builtin_mode:
+                    self._start_builtin()
+                else:
+                    self._start_helper()
+                socks5_url = self.ensure_ready(allow_reregister=False)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    # Stop was requested while the fresh tunnel came up:
+                    # restore the previous device state and let shutdown clean
+                    # the half-started tunnel without waiting for another
+                    # verification cycle.
+                    self._restore_warp_state(state_path, backup_path, old_state_text)
+                    raise
+                self.logger.warning(
+                    "fresh WARP exit could not be brought up: %s: %s; "
+                    "restoring the previous device",
+                    exc.__class__.__name__,
+                    exc,
+                )
+                self._restore_previous_exit(
+                    state_path, backup_path, old_state_text, old_account, config_path
+                )
+                return None
+
+            try:
+                if backup_path.exists():
+                    backup_path.unlink()
+            except OSError:
+                pass
+            self.logger.info(
+                "WARP exit rotation %s complete: fresh anonymous device %s "
+                "verified",
+                step_label,
+                fresh_account.get("id", "ready"),
+            )
+            return Route(label="warp", proxy=socks5_url)
+
+    @staticmethod
     def _prefer_builtin(helper: str) -> bool:
         """True when no external helper binary should be spawned.
 
-        "builtin" (the new default) always uses the in-process tunnel.  The
-        legacy default "wireproxy" falls back to the built-in tunnel when the
-        binary is not installed instead of failing the relay; naming a real
-        helper path still spawns it exactly as in v1.5.
+        "builtin" (the default) always uses the in-process tunnel. The legacy
+        helper name is accepted for compatibility and falls back to the
+        built-in tunnel when the binary is not installed instead of failing
+        the relay; naming a real helper path still spawns that executable.
         """
         if not helper or helper.lower() in {"builtin", "internal", "python"}:
             return True
@@ -4003,7 +4827,7 @@ class WarpManager:
         state_path = Path(str(self.config["warp_state_file"])).expanduser()
         account = register_warp_account(state_path, self.logger)
         account = refresh_warp_client_id(account, state_path, self.logger)
-        # The WireGuard profile is still written for wg-quick/wireproxy style
+        # The WireGuard profile is still written for external WireGuard
         # runtimes and for debugging; the built-in tunnel does not need it.
         write_warp_config(
             account, Path(str(self.config["warp_config_file"])).expanduser()
@@ -4035,9 +4859,8 @@ class WarpManager:
             if resolved is None:
                 raise WarpError(
                     f"WARP helper '{helper}' was not found on PATH. Install a "
-                    "userspace WireGuard-to-SOCKS5 runtime (wireproxy: "
-                    "https://github.com/windtf/wireproxy) or set warp_helper to "
-                    "its binary path; alternatively run any WARP SOCKS5 runtime "
+                    "userspace WireGuard-to-SOCKS5 runtime or set warp_helper "
+                    "to its binary path; alternatively run any WARP SOCKS5 runtime "
                     "yourself and set warp_spawn=false with warp_socks5 "
                     "pointing at its endpoint."
                 )
@@ -4057,7 +4880,7 @@ class WarpManager:
                 f"cannot start WARP helper '{helper}': {exc}"
             ) from exc
 
-    def close(self) -> None:
+    def _stop_tunnel(self, announce: bool = True) -> None:
         """Stop the external helper process and/or the built-in tunnel."""
         process = self._process
         self._process = None
@@ -4071,12 +4894,18 @@ class WarpManager:
                     process.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     pass
-            self.logger.info("WARP helper stopped")
+            if announce:
+                self.logger.info("WARP helper stopped")
         proxy = self._builtin
         self._builtin = None
         if proxy is not None:
             proxy.stop()
-            self.logger.info("built-in WARP tunnel stopped")
+            if announce:
+                self.logger.info("built-in WARP tunnel stopped")
+
+    def close(self) -> None:
+        """Stop the external helper process and/or the built-in tunnel."""
+        self._stop_tunnel(announce=True)
 
 
 # Word pool for randomized probe queries; dev-flavored terms so the traffic
@@ -4099,15 +4928,16 @@ def classify_probe_result(status: int, body: bytes) -> str:
     blocked    a Cloudflare HTML block page: the egress IP never reached Exa
                (keyless access requires a direct IPv4 path, and datacenter or
                hosting ranges are WAF-blocked before any auth or MCP logic)
-    auth       JSON 401/403 from Exa's own gate (OAuth-forced clients, or a
-               keyless network path the server cannot verify) — same remedy
-               as "blocked": different egress, an API key, or OAuth
+    auth       JSON 401/403 from Exa's own gate (the keyless path is refused
+               for this network path)
     error      any other non-2xx answer
     transport  the request never produced an HTTP status
     """
     if status < 0:
         return "transport"
     head = body[:4096].lower()
+    if status == 502 and b'"upstream transport error' in head:
+        return "transport"
     if status == 429:
         return "limited"
     if is_cloudflare_block_page(body):
@@ -4122,34 +4952,43 @@ def classify_probe_result(status: int, body: bytes) -> str:
 
 
 BLOCKED_REMEDY_HINT = (
-    "probe hint: 403/401 answers mean the request never got a free-tier "
-    "answer - this egress IP is Cloudflare-blocked or keyless access is "
-    "refused for this network path (keyless needs a direct IPv4). Remedies: "
-    "route via foxyproxy [X] with a residential exit, force force_ip_family=ipv4, "
-    "or attach an Exa API key (x-api-key header or ?exaApiKey=) / OAuth (?login)."
+    "probe hint: 401/403/429 answers mean the request did not get a free-tier "
+    "answer: this egress IP is refused by the Cloudflare WAF or keyless access "
+    "is unavailable on this path. Only free anonymous WARP exits are used, "
+    "with no Exa account, API key or OAuth; the relay keeps rotating fresh "
+    "WARP exits and retrying through the standard path until a positive "
+    "answer arrives or the probe is stopped."
 )
 
 
 def probe_send(
-    relay: ExaMcpRelay, payload: dict[str, Any], timeout: float, logger: RelayLogger
+    relay: ExaMcpRelay,
+    payload: dict[str, Any],
+    logger: RelayLogger,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> tuple[int, bytes]:
-    """Send one probe request bypassing retries to observe raw upstream behavior."""
+    """Send one probe request through the relay's standard request path.
+
+    Probes call the same perform() as relayed traffic, so unlimited transport
+    retries, route failover and anonymous WARP exit rotation apply to every
+    probe request until a positive answer arrives or should_stop is set.
+    """
     body = json.dumps(payload).encode("utf-8")
     # An empty client header list would reach the upstream with no Accept or
     # Content-Type in native mode, which reads as a bot even on a clean
-    # egress; probes therefore always force the OpenCode v2 header set.
-    try:
-        status, _, content = relay._loop.run(
-            relay.attempt_once(
-                "POST", PROBE_PATH, body, [],
-                fingerprint=True, cloudflare=False,
-            ),
-            timeout=timeout,
-        )
-        return status, content
-    except (httpx.HTTPError, OSError) as exc:
-        logger.info("probe transport error: %s: %s", exc.__class__.__name__, exc)
-        return -1, b""
+    # egress; probes therefore use the OpenCode v2 fingerprint-mode header
+    # set.  The User-Agent still rotates through configured user_agents and
+    # falls back to the OpenCode v2 value only when that list is empty.
+    status, _, content = relay.perform(
+        "POST",
+        PROBE_PATH,
+        body,
+        [],
+        fingerprint=True,
+        cloudflare=False,
+        should_stop=should_stop,
+    )
+    return status, content
 
 
 def _probe_sleep(stop_event: Optional[threading.Event], seconds: float) -> bool:
@@ -4187,7 +5026,6 @@ def run_probes(
 
     count = int(config["probe_count"])
     delay = float(config["probe_delay_seconds"])
-    timeout = float(config["timeout_seconds"]) + 30.0
     summary: dict[int, int] = {}
     total = 0
     errors = 0
@@ -4216,11 +5054,12 @@ def run_probes(
     def tally(status: int, body: bytes) -> str:
         """Count one answer and return its classification for log notes."""
         nonlocal errors, limited, blocked, auth, hinted_blocked
-        if status < 0:
-            errors += 1
-            return "transport"
-        summary[status] = summary.get(status, 0) + 1
+        if status >= 0:
+            summary[status] = summary.get(status, 0) + 1
         kind = classify_probe_result(status, body)
+        if kind == "transport":
+            errors += 1
+            return kind
         if kind == "limited":
             limited += 1
         elif kind == "blocked":
@@ -4242,8 +5081,8 @@ def run_probes(
         if index == 0:
             # Open the session the way opencode v2 does: initialize, the
             # initialized notification, then a tools/list discovery call.
-            # api/mcp.ts limits only tools/call, so this handshake is
-            # free of the daily allowance.
+            # Upstream limits only tools/call, so this handshake is free of
+            # the daily allowance.
             handshake = (
                 (
                     0,
@@ -4251,7 +5090,10 @@ def run_probes(
                     {
                         "protocolVersion": str(config["opencode_protocol_version"]),
                         "capabilities": {},
-                        "clientInfo": {"name": "opencode", "version": "2"},
+                        "clientInfo": {
+                            "name": "opencode",
+                            "version": OPENCODE_CLIENT_VERSION,
+                        },
                     },
                 ),
                 (None, "notifications/initialized", None),
@@ -4265,7 +5107,12 @@ def run_probes(
                     payload["id"] = request_id
                 if params is not None:
                     payload["params"] = params
-                status, body = probe_send(relay, payload, timeout, logger)
+                try:
+                    status, body = probe_send(
+                        relay, payload, logger, should_stop=should_stop
+                    )
+                except RequestStopped:
+                    break
                 total += 1
                 kind = tally(status, body)
                 note = "" if kind == "ok" else " [%s]" % kind
@@ -4287,7 +5134,13 @@ def run_probes(
                 "arguments": {"query": query, "numResults": 2},
             },
         }
-        status, body = probe_send(relay, payload, timeout, logger)
+        try:
+            status, body = probe_send(
+                relay, payload, logger, should_stop=should_stop
+            )
+        except RequestStopped:
+            logger.info("Probe stopped by user after %d request(s)", total)
+            break
         total += 1
         kind = tally(status, body)
         if kind == "transport":
@@ -4331,6 +5184,8 @@ def apply_cli_overrides(
         config["listen"] = args.listen
     if args.target is not None:
         config["target"] = args.target
+    if args.routing_mode is not None:
+        config["routing_mode"] = args.routing_mode
     if args.native_ip is not None:
         config["use_native_ip"] = args.native_ip
     if args.foxyproxy:
@@ -4372,6 +5227,10 @@ def apply_cli_overrides(
         # Operation mode, not a stored setting: register the WARP device and
         # write the WireGuard profile, then exit (handled in main()).
         config["warp_register"] = True
+    if args.warp_rotate is not None:
+        config["warp_rotate"] = args.warp_rotate
+    if args.warp_rotation_attempts is not None:
+        config["warp_rotation_attempts"] = args.warp_rotation_attempts
     if args.probe:
         config["probe"] = True
     if args.probe_count is not None:
@@ -4381,6 +5240,7 @@ def apply_cli_overrides(
     if args.verbose is not None:
         config["verbose"] = args.verbose
     validate_config(config)
+    apply_routing_mode(config)
     return config
 
 
@@ -4391,6 +5251,33 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="Configuration file path")
     parser.add_argument("--listen", help="Override the host:port listener")
     parser.add_argument("--target", help="Override the upstream base URL")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--routing-mode",
+        dest="routing_mode",
+        choices=ROUTING_MODE_CHOICES,
+        help="Routing preset: auto keeps manual switches; foxyproxy_warp "
+        "(mode 1) puts FoxyProxy routes and the anonymous WARP route in one "
+        "pool; foxyproxy_only (mode 2) uses FoxyProxy routes only and never "
+        "starts WARP. Presets disable the native-IP route.",
+    )
+    mode_group.add_argument(
+        "--foxyproxy-warp",
+        dest="routing_mode",
+        action="store_const",
+        const=ROUTING_MODE_FOXYPROXY_WARP,
+        help="Mode 1: FoxyProxy routes plus the anonymous WARP route in one "
+        "pool with rotation and retry (same as --routing-mode foxyproxy_warp)",
+    )
+    mode_group.add_argument(
+        "--foxyproxy-only",
+        dest="routing_mode",
+        action="store_const",
+        const=ROUTING_MODE_FOXYPROXY_ONLY,
+        help="Mode 2: FoxyProxy routes only, without Cloudflare WARP (same as "
+        "--routing-mode foxyproxy_only)",
+    )
+    parser.set_defaults(routing_mode=None)
     parser.add_argument(
         "--foxyproxy",
         action="append",
@@ -4420,7 +5307,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--user-agent-file",
         help="Text file whose first nonempty, non-comment line is the User-Agent",
     )
-    parser.add_argument("--attempts", type=int, help="Transport retry attempts, 1-5")
+    parser.add_argument(
+        "--attempts",
+        type=int,
+        help="Maximum upstream attempts per request, 0 = unlimited (default 0)",
+    )
     parser.add_argument("--timeout", type=float, help="Upstream timeout in seconds")
     parser.add_argument(
         "--insecure",
@@ -4478,9 +5369,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--warp",
         dest="warp",
         action="store_true",
-        help="Route upstream traffic through a Cloudflare WARP egress (the "
-        "opencode2api approach): register a WARP device, write a WireGuard "
-        "profile and run the built-in userspace tunnel (no external helper)",
+        help="Route upstream traffic through a Cloudflare WARP egress: "
+        "register a WARP device, write a WireGuard profile and run the built-in "
+        "userspace tunnel (no external helper)",
     )
     parser.add_argument(
         "--no-warp",
@@ -4492,7 +5383,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--warp-helper",
         help="WARP helper binary (default: the built-in pure-Python tunnel; "
-        "set a wireproxy-style executable to spawn it instead)",
+        "set an external helper executable to spawn it instead)",
     )
     parser.add_argument(
         "--warp-socks5",
@@ -4504,6 +5395,26 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Register the WARP device and write the WireGuard profile, "
         "then exit",
+    )
+    parser.add_argument(
+        "--warp-rotate",
+        dest="warp_rotate",
+        action="store_true",
+        help="Register a fresh WARP device and restart the tunnel when Exa "
+        "refuses the current WARP exit (default on)",
+    )
+    parser.add_argument(
+        "--no-warp-rotate",
+        dest="warp_rotate",
+        action="store_false",
+        help="Keep the current WARP exit on upstream refusals",
+    )
+    parser.set_defaults(warp_rotate=None)
+    parser.add_argument(
+        "--warp-rotation-attempts",
+        type=int,
+        help="Maximum fresh anonymous WARP device registrations per run for "
+        "exit rotation, 0 = unlimited (default 0)",
     )
     parser.add_argument(
         "--probe",
@@ -4614,7 +5525,7 @@ class KeyReader:
 
 
 class PanelTui:
-    """In-place TUI panel, modeled on the mozvpn live panel.
+    """In-place TUI panel.
 
     The panel occupies the last N lines of the terminal. Every log line is
     written above it (cursor lifts N lines, line is printed, panel is
@@ -4672,10 +5583,13 @@ class PanelTui:
         # bring-up on top and the panel shows "starting..." meanwhile.
         self._warp_busy = False
         self._warp_new_value: Optional[bool] = None
+        self._mode_pending: Optional[str] = None
         self._warp_thread: Optional[threading.Thread] = None
         # Set when the panel loop exits, so a toggle still in flight does
         # not touch the relay after main() has closed it.
         self._tui_closed = False
+        self._prompt_active = False
+        self._prompt_lines: list[str] = []
         enable_windows_vt()
         logger.attach_tui(self)
 
@@ -4729,7 +5643,14 @@ class PanelTui:
 
             on, off = self._label("on"), self._label("off")
             fingerprint = on if self.config["opencode_fingerprint"] else off
-            if self._warp_busy and self._warp_new_value:
+            routing_mode = str(
+                self.config.get("routing_mode", ROUTING_MODE_AUTO)
+            )
+            if self._warp_busy and self._mode_pending is not None:
+                cloudflare = on if self.config["cloudflare_fingerprint"] else off
+                warp = on if self.config["warp_enabled"] else off
+                routing_mode = self._label("starting")
+            elif self._warp_busy and self._warp_new_value:
                 # The bring-up worker has not swapped the routes yet; show
                 # the pending state instead of the still-off config values.
                 starting = self._label("starting")
@@ -4763,7 +5684,7 @@ class PanelTui:
             lines = [
                 f"🔒 Exa MCP Local Relay v{RELAY_VERSION} — {self._label(state)}",
                 f"→ listen: {self.config['listen']}   target: {self.config['target']}",
-                f"🛣 routes: {routes_text}",
+                f"🛣 routes: {routes_text}   mode: {routing_mode}",
                 (
                     f"🕵 fingerprint: {fingerprint}   ☁ cloudflare: {cloudflare}   "
                     f"🛡 warp: {warp}   🦊 foxyproxy: {foxyproxy}   🔑 key: {api_key}   "
@@ -4795,6 +5716,9 @@ class PanelTui:
     def log_line(self, line: str) -> None:
         """Write one log line above the panel and redraw the panel."""
         with self._lock:
+            if self._prompt_active:
+                self._prompt_lines.append(line)
+                return
             lines = self._render()
             chunk: list[str] = []
             if self.panel_height:
@@ -4838,6 +5762,7 @@ class PanelTui:
             new_value = not bool(self.config["cloudflare_fingerprint"])
             self._warp_busy = True
             self._warp_new_value = new_value
+            self._mode_pending = None
             self._dirty = True  # repaint the panel with the pending state
         self._warp_thread = threading.Thread(
             target=self._cloudflare_worker, name="exa-warp-toggle", daemon=True
@@ -4849,6 +5774,7 @@ class PanelTui:
         try:
             with self._lock:
                 trial = dict(self.config)
+                trial["routing_mode"] = ROUTING_MODE_AUTO
                 trial["cloudflare_fingerprint"] = new_value
                 trial["warp_enabled"] = new_value
                 if new_value:
@@ -4864,6 +5790,7 @@ class PanelTui:
                     # The panel loop has exited and main() is shutting the
                     # relay down; do not swap routes into a closed relay.
                     return
+                self.config["routing_mode"] = ROUTING_MODE_AUTO
                 self.config["cloudflare_fingerprint"] = new_value
                 self.config["warp_enabled"] = new_value
                 if new_value:
@@ -4884,12 +5811,20 @@ class PanelTui:
             with self._lock:
                 self._warp_busy = False
                 self._warp_new_value = None
+                self._mode_pending = None
                 self._dirty = True  # repaint the final state
 
     def _toggle_foxyproxy(self) -> None:
         with self._lock:
+            if self._warp_busy:
+                self.logger.warning(
+                    "another route change is still in progress; "
+                    "try again after it finishes"
+                )
+                return
             new_value = not bool(self.config["foxyproxy_enabled"])
             trial = dict(self.config)
+            trial["routing_mode"] = ROUTING_MODE_AUTO
             trial["foxyproxy_enabled"] = new_value
         try:
             routes = collect_routes(trial, self.logger, self.warp_manager)
@@ -4897,12 +5832,226 @@ class PanelTui:
             self.logger.error("foxyproxy toggle failed: %s", exc)
             return
         with self._lock:
+            self.config["routing_mode"] = ROUTING_MODE_AUTO
             self.config["foxyproxy_enabled"] = new_value
         self.relay.set_routes(routes)
         self.logger.info(
             "foxyproxy -> %s, %d route(s) active", "on" if new_value else "off",
             len(routes),
         )
+
+    def _prompt_foxyproxy_path(self) -> Optional[Path]:
+        with self._lock:
+            busy = self._warp_busy
+        if busy:
+            self.logger.warning(
+                "another route change is still in progress; "
+                "try again after it finishes"
+            )
+            return None
+        with self._lock:
+            if self.panel_height:
+                sys.stdout.write("\x1b[%dA\x1b[J" % self.panel_height)
+                self.panel_height = 0
+            sys.stdout.flush()
+            self._prompt_active = True
+            self._prompt_lines = []
+        selected: Optional[Path] = None
+        try:
+            while True:
+                try:
+                    raw = input(self._label("foxyproxy_prompt"))
+                except (EOFError, KeyboardInterrupt):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    break
+                value = raw.strip()
+                if (
+                    len(value) >= 2
+                    and value[0] == value[-1]
+                    and value[0] in ("'", '"')
+                ):
+                    value = value[1:-1].strip()
+                if not value:
+                    break
+                candidate = Path(os.path.expandvars(value)).expanduser()
+                if not candidate.is_file():
+                    print(
+                        "error: FoxyProxy configuration does not exist: %s"
+                        % candidate
+                    )
+                    sys.stdout.flush()
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                    parse_foxyproxy_file(resolved)
+                except (ConfigError, OSError, UnicodeDecodeError) as exc:
+                    print("error: %s" % exc)
+                    sys.stdout.flush()
+                    continue
+                selected = resolved
+                break
+        finally:
+            with self._lock:
+                self._prompt_active = False
+                pending = self._prompt_lines
+                self._prompt_lines = []
+                self._dirty = True
+            for line in pending:
+                self.log_line(line)
+        return selected
+
+    def _add_foxyproxy_file(self, path: Path) -> None:
+        with self._lock:
+            if self._warp_busy:
+                self.logger.warning(
+                    "another route change is still in progress; "
+                    "try again after it finishes"
+                )
+                return
+            self._warp_busy = True
+            self._warp_new_value = None
+            self._mode_pending = None
+            self._dirty = True
+        self._warp_thread = threading.Thread(
+            target=self._foxyproxy_file_worker,
+            args=(path,),
+            name="exa-foxyproxy-file",
+            daemon=True,
+        )
+        self._warp_thread.start()
+
+    def _foxyproxy_file_worker(self, path: Path) -> None:
+        try:
+            with self._lock:
+                mode = str(self.config.get("routing_mode", ROUTING_MODE_AUTO))
+                paths = [str(item) for item in self.config.get("foxyproxy_paths", [])]
+                target_key = os.path.normcase(str(path))
+                known_keys: set[str] = set()
+                for item in paths:
+                    try:
+                        expanded = Path(item).expanduser().resolve()
+                    except OSError:
+                        expanded = Path(item).expanduser()
+                    known_keys.add(os.path.normcase(str(expanded)))
+                added = target_key not in known_keys
+                if added:
+                    paths.append(str(path))
+                trial = dict(self.config)
+                trial["foxyproxy_paths"] = list(paths)
+                if mode == ROUTING_MODE_AUTO:
+                    trial["foxyproxy_enabled"] = True
+            try:
+                apply_routing_mode(trial)
+                routes = collect_routes(trial, self.logger, self.warp_manager)
+            except (ConfigError, WarpError) as exc:
+                self.logger.error(
+                    "FoxyProxy file add failed for %s: %s", path, exc
+                )
+                return
+            with self._lock:
+                if self._tui_closed:
+                    return
+                self.config["foxyproxy_paths"] = list(paths)
+                if mode == ROUTING_MODE_AUTO:
+                    self.config["foxyproxy_enabled"] = True
+                apply_routing_mode(self.config)
+            self.relay.set_routes(routes)
+            self.logger.info(
+                "FoxyProxy configuration %s: %s, %d file(s), %d route(s) active",
+                "added" if added else "already listed",
+                path,
+                len(paths),
+                len(routes),
+            )
+        except Exception as exc:
+            self.logger.error(
+                "FoxyProxy file add crashed: %s: %s",
+                exc.__class__.__name__,
+                exc,
+            )
+        finally:
+            with self._lock:
+                self._warp_busy = False
+                self._warp_new_value = None
+                self._mode_pending = None
+                self._dirty = True
+
+    def _cycle_routing_mode(self) -> None:
+        cycle = (
+            ROUTING_MODE_AUTO,
+            ROUTING_MODE_FOXYPROXY_WARP,
+            ROUTING_MODE_FOXYPROXY_ONLY,
+        )
+        with self._lock:
+            if self._warp_busy:
+                self.logger.warning(
+                    "cloudflare+warp or routing mode change is still in "
+                    "progress; try again after it finishes"
+                )
+                return
+            current = str(self.config.get("routing_mode", ROUTING_MODE_AUTO))
+            try:
+                next_mode = cycle[(cycle.index(current) + 1) % len(cycle)]
+            except ValueError:
+                next_mode = ROUTING_MODE_AUTO
+            if next_mode in (
+                ROUTING_MODE_FOXYPROXY_WARP,
+                ROUTING_MODE_FOXYPROXY_ONLY,
+            ) and not self.config.get("foxyproxy_paths"):
+                self.logger.warning(
+                    "routing mode %s requires FoxyProxy JSON files in "
+                    "foxyproxy_paths; add --foxyproxy PATH or configure "
+                    "foxyproxy_paths first",
+                    next_mode,
+                )
+                return
+            self._warp_busy = True
+            self._warp_new_value = None
+            self._mode_pending = next_mode
+            self._dirty = True
+        self._warp_thread = threading.Thread(
+            target=self._mode_worker,
+            args=(next_mode,),
+            name="exa-routing-mode",
+            daemon=True,
+        )
+        self._warp_thread.start()
+
+    def _mode_worker(self, next_mode: str) -> None:
+        try:
+            with self._lock:
+                trial = dict(self.config)
+                trial["routing_mode"] = next_mode
+            try:
+                apply_routing_mode(trial)
+                routes = collect_routes(trial, self.logger, self.warp_manager)
+            except (ConfigError, WarpError) as exc:
+                self.logger.error("routing mode %s failed: %s", next_mode, exc)
+                return
+            with self._lock:
+                if self._tui_closed:
+                    return
+                self.config["routing_mode"] = next_mode
+                apply_routing_mode(self.config)
+            self.relay.set_routes(routes)
+            self.logger.info(
+                "routing mode -> %s, %d route(s) active",
+                next_mode,
+                len(routes),
+            )
+        except Exception as exc:  # never kill the worker from the TUI
+            self.logger.error(
+                "routing mode change crashed: %s: %s",
+                exc.__class__.__name__,
+                exc,
+            )
+        finally:
+            with self._lock:
+                self._warp_busy = False
+                self._warp_new_value = None
+                self._mode_pending = None
+                self._dirty = True
 
     def _toggle_verbose(self) -> None:
         with self._lock:
@@ -4992,6 +6141,16 @@ class PanelTui:
                         self._toggle_cloudflare()
                     elif key in ("x", "X"):
                         self._toggle_foxyproxy()
+                    elif key in ("a", "A"):
+                        reader.close()
+                        try:
+                            selected = self._prompt_foxyproxy_path()
+                        finally:
+                            reader = KeyReader()
+                        if selected is not None:
+                            self._add_foxyproxy_file(selected)
+                    elif key in ("m", "M"):
+                        self._cycle_routing_mode()
                     elif key in ("v", "V"):
                         self._toggle_verbose()
                     elif key in ("p", "P"):
@@ -5065,7 +6224,9 @@ def main() -> int:
     warp_manager = WarpManager(config, logger)
     try:
         routes = collect_routes(config, logger, warp_manager)
-        relay = ExaMcpRelay(config, routes, logger)
+        relay = ExaMcpRelay(
+            config, routes, logger, route_rotator=warp_manager.rotate_exit
+        )
     except (ConfigError, WarpError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         if warp_manager is not None:
@@ -5075,7 +6236,11 @@ def main() -> int:
     if config["probe"]:
         # Non-interactive probe mode: console output, exactly as before.
         try:
-            return run_probes(relay, config, logger)
+            try:
+                return run_probes(relay, config, logger)
+            except KeyboardInterrupt:
+                logger.info("Probe stopped by user")
+                return 130
         finally:
             relay.close()
             if warp_manager is not None:
