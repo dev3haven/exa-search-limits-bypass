@@ -1,6 +1,27 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.6.3, this revision:
+  * The built-in WARP tunnel now races Cloudflare's WARP endpoints over BOTH
+    address families, IPv6 anycast first.  The v1.6.2 candidate set was
+    IPv4-only (socket.getaddrinfo pinned to AF_INET, the UDP socket bound to
+    "0.0.0.0", resolved addresses truncated to two), so on a line that
+    filters outbound UDP to Cloudflare's IPv4 WARP ranges every handshake
+    initiation died silently - exactly the reported "WARP handshake gave up
+    after 12 attempt(s)" while jasonxu114514/opencode2api's WARP egress kept
+    working on the same network: its internal/warp keeps an IPv6 socket
+    beside the IPv4 one (internal/warp/bind.go simpleBind), resolves both
+    record types, prefers IPv6 endpoints (internal/warp/exit.go
+    preferIPv6Endpoints) and carries an IPv6 anycast fallback endpoint
+    (internal/warp/registrar.go fallbackEndpoints).  warp2s5, the project
+    the built-in tunnel is adapted from, orders its candidates IPv6-first
+    for the same measured reason.  The tunnel now opens one UDP socket per
+    family, sends every initiation to the IPv4 and IPv6 candidates alike,
+    and keeps using whichever endpoint actually answers for transport data.
+    A missing IPv6 route only removes the IPv6 candidates (send errors are
+    swallowed per endpoint); on an IPv4-only host the reachable candidate
+    set and the failure behavior are unchanged from v1.6.2.
+
 v1.6.2, this revision:
   * [C] no longer freezes the whole panel while the WARP egress is being
     brought up.  _toggle_cloudflare ran collect_routes (WarpManager
@@ -246,7 +267,7 @@ try:
 except ModuleNotFoundError:  # checked where the built-in tunnel is started
     CRYPTOGRAPHY_AVAILABLE = False
 
-RELAY_VERSION = "1.6.2"
+RELAY_VERSION = "1.6.3"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -344,6 +365,23 @@ WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 WARP_FALLBACK_PORTS = (
     2408, 500, 1701, 4500, 854, 859, 864, 878, 880, 890, 891, 894,
 )
+
+# Known anycast WARP endpoint hosts raced beside the device's registered
+# endpoint, the same fallback set opencode2api keeps in
+# internal/warp/registrar.go (fallbackEndpoints), including the IPv6 anycast
+# address: on a network that filters UDP to Cloudflare's IPv4 WARP ranges
+# the IPv6 candidates are usually what still answers.
+WARP_FALLBACK_ENDPOINTS = (
+    "engage.cloudflareclient.com",
+    "162.159.192.1",
+    "162.159.193.1",
+    "2606:4700:d0::a29f:c001",
+)
+
+# Upper bound on raced endpoints per handshake attempt (opencode2api probes
+# at most probeCandidates=10 endpoints; this keeps the wider port sweep in
+# trade while bounding the per-attempt packet count).
+WARP_MAX_ENDPOINTS = 24
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": "127.0.0.1:8947",
@@ -2301,7 +2339,13 @@ class WireGuardTunnel:
         self.queue_size = queue_size
         self.log = logger or _WarpLogger(RelayLogger(False))
 
-        self._transport: Optional[asyncio.DatagramTransport] = None
+        # One UDP socket per address family; handshake initiations race
+        # every endpoint on its matching socket and transport data goes to
+        # the endpoint that actually answered.  Both proven reference
+        # implementations keep such a family pair (warp2s5's _Path objects,
+        # opencode2api's simpleBind with the IPv4 socket beside the IPv6
+        # one), so a network that only passes one family still handshakes.
+        self._transports: dict[int, asyncio.DatagramTransport] = {}
         self._active: Optional[tuple] = None
         self._pending_chain_key: Optional[bytes] = None
         self._pending_hash: Optional[bytes] = None
@@ -2319,9 +2363,21 @@ class WireGuardTunnel:
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
-        self._transport, _ = await loop.create_datagram_endpoint(
-            lambda: _UdpProtocol(self), local_addr=("0.0.0.0", 0)
-        )
+        # A family that cannot open (no IPv6 on the host) is simply absent;
+        # its candidates are then unreachable, exactly as before v1.6.3.
+        for family, local_addr in (
+            (socket.AF_INET, ("0.0.0.0", 0)),
+            (socket.AF_INET6, ("::", 0)),
+        ):
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _UdpProtocol(self), local_addr=local_addr
+                )
+            except OSError:
+                continue
+            self._transports[family] = transport
+        if not self._transports:
+            raise WarpError("cannot open any UDP socket for the WARP tunnel")
         self._timer_task = asyncio.create_task(self._timer_loop())
         self._initiate_handshake()
 
@@ -2333,17 +2389,30 @@ class WireGuardTunnel:
                 await self._timer_task
             except Exception:
                 pass
-        if self._transport is not None:
-            self._transport.close()
-            self._transport = None
+        for transport in self._transports.values():
+            transport.close()
+        self._transports.clear()
 
     # ------------------------------------------------------------ handshake
     def _new_index(self) -> int:
         self._next_index = (self._next_index + 1) & 0xFFFFFFFF
         return self._next_index
 
+    def _send_to(self, message: bytes, endpoint: tuple) -> None:
+        """Send one datagram to an endpoint through its family's socket."""
+        family = socket.AF_INET6 if ":" in endpoint[0] else socket.AF_INET
+        transport = self._transports.get(family)
+        if transport is None:
+            return
+        try:
+            transport.sendto(message, endpoint)
+        except OSError:
+            # For example an IPv6 endpoint without an IPv6 route: that
+            # candidate simply never answers and the others keep racing.
+            self.log.debug("udp send to %s failed", endpoint)
+
     def _initiate_handshake(self) -> None:
-        if self._closed or not self.endpoints or self._transport is None:
+        if self._closed or not self.endpoints or not self._transports:
             return
         self._pending_index = self._new_index()
         self._pending_ephemeral = X25519PrivateKey.generate()
@@ -2359,7 +2428,7 @@ class WireGuardTunnel:
         self._pending_sent_at = time.monotonic()
         self._attempts += 1
         for endpoint in self.endpoints:
-            self._transport.sendto(message, endpoint)
+            self._send_to(message, endpoint)
         self.log.debug(
             "sent handshake initiation #%d (index %d)",
             self._attempts,
@@ -2442,12 +2511,12 @@ class WireGuardTunnel:
         self, payload: bytes, keypair: Optional[_WarpKeypair] = None
     ) -> None:
         keypair = keypair or self._current
-        if keypair is None or self._transport is None:
+        if keypair is None or not self._transports:
             return
         message = keypair.encrypt(payload)
         endpoint = self._active
         if endpoint is not None:
-            self._transport.sendto(message, endpoint)
+            self._send_to(message, endpoint)
 
     def _flush_queue(self) -> None:
         queue, self._queue = self._queue, []
@@ -2502,10 +2571,13 @@ class WireGuardTunnel:
                     if now - self._pending_sent_at > WG_REKEY_TIMEOUT:
                         if self._attempts >= WG_MAX_HANDSHAKE_ATTEMPTS:
                             self.log.warning(
-                                "WARP handshake gave up after %d attempt(s); "
-                                "check whether your network allows outbound UDP "
-                                "to Cloudflare (ports 2408, 500, 1701, 4500)",
+                                "WARP handshake gave up after %d attempt(s) on "
+                                "%d candidate endpoint(s); check whether your "
+                                "network allows outbound UDP to Cloudflare on "
+                                "IPv4 and IPv6 (ports 2408, 500, 1701, 4500 "
+                                "plus the 854-894 alternates)",
                                 self._attempts,
+                                len(self.endpoints),
                             )
                             self._pending_ephemeral = None
                             self._attempts = 0
@@ -3536,10 +3608,16 @@ def warp_reserved_from_client_id(client_id: str) -> bytes:
 def resolve_warp_endpoints(endpoint: str) -> list:
     """Turn the device endpoint into (ip, port) candidates to race.
 
-    The WARP endpoint (engage.cloudflareclient.com or an anycast IP) listens
-    on UDP 2408 plus a set of alternates the official client tries; racing
-    them the way warp2s5 does makes the tunnel survive networks that only
-    pass some of the ports.
+    Candidates are resolved over BOTH address families and the IPv6 anycast
+    endpoints go first, the way warp2s5 (which measured the IPv6 WARP
+    endpoints as the more stable ones and orders its candidates
+    accordingly) and opencode2api (preferIPv6Endpoints in
+    internal/warp/exit.go plus the fallbackEndpoints list in
+    internal/warp/registrar.go) build theirs: a network that filters
+    outbound UDP to Cloudflare's IPv4 WARP ranges usually still answers the
+    IPv6 candidates, which is exactly the "handshake gave up after N
+    attempt(s)" case the previous IPv4-only candidate set could never
+    survive.
     """
     host = "engage.cloudflareclient.com"
     first_port = 2408
@@ -3551,30 +3629,46 @@ def resolve_warp_endpoints(endpoint: str) -> list:
             if host_text:
                 host = host_text
             first_port = int(port_text)
+
+    candidates = [host] + [h for h in WARP_FALLBACK_ENDPOINTS if h != host]
+    v6_addresses: list = []
+    v4_addresses: list = []
+    for candidate in candidates:
+        try:
+            infos = socket.getaddrinfo(candidate, None, type=socket.SOCK_DGRAM)
+        except OSError:
+            continue
+        for info in infos:
+            family = info[0]
+            address = str(info[4][0])
+            if family == socket.AF_INET6:
+                if address not in v6_addresses:
+                    v6_addresses.append(address)
+            elif family == socket.AF_INET:
+                if address not in v4_addresses:
+                    v4_addresses.append(address)
+
+    # IPv6 first, then IPv4; two anycast addresses per family bound the
+    # per-attempt traffic the way opencode2api bounds its candidate list.
+    addresses = v6_addresses[:2] + v4_addresses[:2]
+    if not addresses:
+        addresses = [host]
+
     ports: list = [first_port]
     for port in WARP_FALLBACK_PORTS:
         if port not in ports:
             ports.append(port)
-    addresses: list = []
-    try:
-        infos = socket.getaddrinfo(
-            host, None, family=socket.AF_INET, type=socket.SOCK_DGRAM
-        )
-    except OSError:
-        infos = []
-    for info in infos:
-        address = str(info[4][0])
-        if address not in addresses:
-            addresses.append(address)
-    if not addresses:
-        addresses = [host]
+
     endpoints: list = []
     # Port-major order, the way warp2s5 orders its scan candidates: every
-    # resolved host on the first port, then every host on the next, so a
-    # filter that passes one port on any anycast address still answers.
+    # resolved address (IPv6 first, then IPv4) on the first port, then every
+    # address on the next, so a filter that passes one port on any anycast
+    # address still answers.
     for port in ports:
-        for address in addresses[:2]:
+        for address in addresses:
             endpoints.append((address, port))
+            if len(endpoints) >= WARP_MAX_ENDPOINTS:
+                return endpoints
     return endpoints
 
 
