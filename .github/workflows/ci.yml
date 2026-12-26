@@ -515,6 +515,8 @@ jobs:
           EXA_RELAY_UID="$(id -u)"
           EXA_RELAY_GID="$(id -g)"
           export EXA_RELAY_UID EXA_RELAY_GID
+          mkdir -p data
+          : > data/foxyproxy.json
           docker compose up -d --build
           container_id="$(docker compose ps -q exa-relay)"
           for _ in $(seq 1 60); do
