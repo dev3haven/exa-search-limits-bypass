@@ -23,6 +23,7 @@ import os
 import random
 import re
 import secrets
+import signal
 import shutil
 import socket
 import struct
@@ -1588,17 +1589,45 @@ class RelayHandler(BaseHTTPRequestHandler):
 
 
 def default_config_path() -> Path:
+    override = os.environ.get("EXA_RELAY_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path(__file__).resolve().parent / CONFIG_NAME
 
 
-def write_default_config(path: Path) -> None:
-    payload = json.dumps(DEFAULT_CONFIG, indent=2, sort_keys=True) + "\n"
+def write_default_config(path: Path, config: Optional[dict[str, Any]] = None) -> None:
+    payload = json.dumps(
+        DEFAULT_CONFIG if config is None else config, indent=2, sort_keys=True
+    ) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(payload, encoding="utf-8")
+    temp_path = path.with_name(path.name + ".tmp")
+    temp_path.write_text(payload, encoding="utf-8")
     try:
-        os.chmod(path, 0o600)
+        os.chmod(temp_path, 0o600)
     except OSError:
         pass
+    os.replace(temp_path, path)
+
+
+def _parse_env_value(name: str, raw: str, default: Any) -> Any:
+    if isinstance(default, str):
+        return raw
+    if default is None and raw.strip() == "":
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        if default is None:
+            return raw
+        raise ConfigError(f"Invalid JSON value in {name}: {exc}") from exc
+
+
+def apply_env_overrides(config: dict[str, Any]) -> dict[str, Any]:
+    for key, default in DEFAULT_CONFIG.items():
+        env_name = "EXA_RELAY_" + key.upper()
+        if env_name in os.environ:
+            config[key] = _parse_env_value(env_name, os.environ[env_name], default)
+    return config
 
 
 def parse_listen(value: str) -> tuple[str, int]:
@@ -1638,7 +1667,9 @@ def load_config(cli_path: Optional[str]) -> tuple[dict[str, Any], Path]:
         )
     config = dict(DEFAULT_CONFIG)
     config.update({key: raw[key] for key in raw if key in DEFAULT_CONFIG})
+    apply_env_overrides(config)
     validate_config(config)
+    write_default_config(path, config)
     return config, path
 
 
@@ -1877,7 +1908,15 @@ def parse_foxyproxy_file(
     path: Path, logger: Optional[RelayLogger] = None
 ) -> list[str]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"Cannot read FoxyProxy configuration {path}: {exc}") from exc
+    if not text.strip():
+        if logger is not None:
+            logger.info("Loaded 0 proxies from %s", path)
+        return []
+    try:
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Invalid FoxyProxy JSON in {path}: {exc}") from exc
 
@@ -1896,6 +1935,10 @@ def parse_foxyproxy_file(
         entries = []
     if not isinstance(entries, list):
         raise ConfigError(f"FoxyProxy proxies field must be a list in {path}")
+    if not entries:
+        if logger is not None:
+            logger.info("Loaded 0 proxies from %s", path)
+        return []
 
     proxies: list[str] = []
     for position, item in enumerate(entries, start=1):
@@ -6181,6 +6224,10 @@ class PanelTui:
             self.logger.info("relay stopped by user")
 
 
+def _raise_keyboard_interrupt(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> int:
     parser = build_argument_parser()
     args = parser.parse_args()
@@ -6194,6 +6241,8 @@ def main() -> int:
 
     logger = RelayLogger(verbose=bool(config["verbose"]))
     logger.info("Configuration: %s", config_path)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
     if config.get("warp_register"):
         # One-shot mode: register the WARP device and write the WireGuard
