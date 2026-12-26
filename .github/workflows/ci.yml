@@ -493,6 +493,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      COMPOSE_FILE: compose.yaml
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -500,8 +502,12 @@ jobs:
       - name: Validate Compose file and Python syntax
         run: |
           set -euo pipefail
+          if [ ! -f "$COMPOSE_FILE" ]; then
+            echo "ERROR: $COMPOSE_FILE is missing from commit ${GITHUB_SHA}; commit compose.yaml together with Dockerfile and the workflow." >&2
+            exit 1
+          fi
           python -c "import ast, pathlib; ast.parse(pathlib.Path('exa-search-limits-bypass.py').read_text(encoding='utf-8')); print('python syntax OK')"
-          docker compose config --quiet
+          docker compose -f "$COMPOSE_FILE" config --quiet
 
       - name: Start stack and wait for health
         run: |
