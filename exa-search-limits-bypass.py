@@ -1,6 +1,30 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.6.4, this revision:
+  * The "[C] cloudflare+warp never starts" defect is fixed at the protocol
+    layer.  _WarpKeypair.encrypt/_WarpKeypair.decrypt composed the WireGuard
+    transport AEAD nonce backwards: counter (LE64) first, then 4 zero bytes.
+    The WireGuard spec composes it the other way round - "32 bits of zeros
+    followed by the 64-bit little-endian value of counter" (wireguard.com/
+    protocol, AEAD definition) - and wireguard-go writes the counter into
+    nonce[4:] of a zeroed 12-byte nonce (device/send.go RoutineEncryption;
+    the receive path mirrors it).  The consequence was exactly the reported
+    behavior: the handshake itself still completed, because every handshake
+    AEAD call uses the hardcoded all-zero counter-0 nonce, which is
+    identical under either byte order, so the session looked established
+    and the panel showed "cloudflare: starting... / warp: starting...".
+    But every transport packet was then encrypted under a nonce Cloudflare's
+    endpoint never accepts: the server silently dropped all of them, no TCP
+    data ever crossed the tunnel, the cdn-cgi/trace verification never saw
+    warp=on, and after warp_startup_timeout the toggle failed closed - on
+    every retry, on every network, no matter how many endpoints raced.  The
+    nonce composition now follows the spec (zeros first, LE64 counter
+    second) in both directions; nothing else in the tunnel, the candidate
+    racing, the lifecycle or the fail-closed behavior changed.  No new
+    dependencies: the fix is byte order only, and the relay keeps running
+    on the same modules as before.
+
 v1.6.3, this revision:
   * The built-in WARP tunnel now races Cloudflare's WARP endpoints over BOTH
     address families, IPv6 anycast first.  The v1.6.2 candidate set was
@@ -267,7 +291,7 @@ try:
 except ModuleNotFoundError:  # checked where the built-in tunnel is started
     CRYPTOGRAPHY_AVAILABLE = False
 
-RELAY_VERSION = "1.6.3"
+RELAY_VERSION = "1.6.4"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -2219,7 +2243,18 @@ class _WarpKeypair:
         counter = self.send_counter
         self.send_counter += 1
         # AEAD nonce: 4 zero bytes followed by the little-endian counter.
-        nonce = struct.pack("<Q", counter) + b"\x00\x00\x00\x00"
+        # The order matters: the WireGuard spec composes the ChaCha20Poly1305
+        # nonce from "32 bits of zeros followed by the 64-bit little-endian
+        # value of counter" (wireguard.com/protocol), and wireguard-go writes
+        # the counter into nonce[4:] of a zeroed 12-byte nonce (device/send.go
+        # RoutineEncryption).  With the counter first every transport packet
+        # was encrypted under a nonce the endpoint never accepts: the
+        # handshake itself still completes (its AEAD calls all use the
+        # all-zero counter-0 nonce, which is identical under either order),
+        # but the server silently dropped every transport packet, no data
+        # ever crossed the tunnel and the exit verification never saw
+        # warp=on - the "[C] never starts" defect.
+        nonce = b"\x00\x00\x00\x00" + struct.pack("<Q", counter)
         header = (
             bytes((WG_MSG_TRANSPORT,))
             + self.reserved
@@ -2236,7 +2271,10 @@ class _WarpKeypair:
             return None
         if not self.replay.check(counter):
             return None
-        nonce = struct.pack("<Q", counter) + b"\x00\x00\x00\x00"
+        # Same nonce composition as encrypt(): 4 zero bytes, then the LE64
+        # counter (WireGuard spec; wireguard-go receive path writes the
+        # counter into nonce[4:] of a zeroed 12-byte nonce).
+        nonce = b"\x00\x00\x00\x00" + struct.pack("<Q", counter)
         try:
             payload = self.recv.decrypt(nonce, packet[WG_TRANSPORT_HEADER:], b"")
         except Exception:
