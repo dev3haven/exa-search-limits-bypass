@@ -1,6 +1,30 @@
 #!/usr/bin/env python3
 """A local, policy-compliant relay for the hosted Exa MCP endpoint.
 
+v1.6, this revision:
+  * The WARP egress no longer needs an external helper.  The relay ships a
+    built-in userspace tunnel adapted from mpmp666/warp2s5: a pure-Python
+    WireGuard client (Noise_IKpsk2 over UDP; BLAKE2s from hashlib, X25519 and
+    ChaCha20-Poly1305 from the cryptography package), a userspace IPv4/TCP
+    stack and a local SOCKS5 listener, all on one asyncio loop thread - no
+    wireproxy, no wg-quick, no TUN device, nothing outside pip packages.
+    warp_helper now defaults to "builtin"; the legacy value "wireproxy"
+    automatically falls back to the built-in tunnel when the binary is not
+    installed (the reported "WARP helper 'wireproxy' was not found on PATH"
+    error is gone), and naming a real helper binary still spawns it.
+  * WARP registration now persists the device client_id, and the tunnel
+    sends it as the WireGuard reserved header bytes (config.client_id ->
+    3 bytes) that Cloudflare's endpoint expects in every packet.  State
+    files written by v1.5 are refreshed once via GET /reg/{id} instead of
+    burning a fresh registration.
+  * Handshake initiations race the endpoint port set (2408 plus the 500 /
+    1701 / 4500 alternates the official client uses) and lock onto the
+    first endpoint that answers, so a network filtering one port still
+    brings the tunnel up.
+  * [C] now toggles cloudflare+warp together, as the panel label says:
+    browser-shaped headers plus the WARP egress route, rebuilt live through
+    the existing collect_routes path.
+
 v1.5, this revision:
   * Root cause of the persistent Cloudflare refusals found by comparing with
     jasonxu114514/opencode2api v1.5.2: that gateway does not beat Cloudflare
@@ -120,7 +144,10 @@ import argparse
 import asyncio
 import base64
 import concurrent.futures
+import hashlib
+import hmac
 import importlib.util
+import ipaddress
 import json
 import os
 import random
@@ -128,6 +155,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -136,7 +164,7 @@ import unicodedata
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 from urllib.parse import quote, urlparse
 
 try:
@@ -149,7 +177,24 @@ except ModuleNotFoundError:
     )
     raise SystemExit(2) from None
 
-RELAY_VERSION = "1.5"
+# The built-in WARP tunnel needs real X25519 and ChaCha20-Poly1305
+# implementations; pure-Python primitives would be too slow for per-packet
+# crypto.  Only the WARP mode requires this package - the rest of the relay
+# (including WARP registration, which keeps its dependency-free X25519) runs
+# without it.
+try:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+        X25519PrivateKey,
+        X25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    CRYPTOGRAPHY_AVAILABLE = True
+except ModuleNotFoundError:  # checked where the built-in tunnel is started
+    CRYPTOGRAPHY_AVAILABLE = False
+
+RELAY_VERSION = "1.6"
 CONFIG_NAME = "exa-proxy.config.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -238,6 +283,9 @@ WARP_REGISTRATION_ATTEMPTS = 3
 # Exit verification: Cloudflare's trace endpoint reports warp=on / warp=plus
 # when the request really leaves through WARP.
 WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+# UDP ports the WARP endpoints are known to listen on besides 2408; the
+# built-in tunnel races them (the official client tries the same alternates).
+WARP_FALLBACK_PORTS = (2408, 500, 1701, 4500)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": "127.0.0.1:8947",
@@ -262,7 +310,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "force_ip_family": "ipv4",
     "auto_failover": True,
     "warp_enabled": False,
-    "warp_helper": "wireproxy",
+    "warp_helper": "builtin",
     "warp_socks5": "socks5://127.0.0.1:25344",
     "warp_spawn": True,
     "warp_state_file": "exa-warp.account.json",
@@ -368,7 +416,7 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "routes_blocked": "{n} blocked",
         "foxyproxy_count": "{n} proxies",
         "keys": (
-            "⌨ [F] fingerprint  [C] cloudflare  [X] foxyproxy  [V] verbose  "
+            "⌨ [F] fingerprint  [C] cloudflare+warp  [X] foxyproxy  [V] verbose  "
             "[P] probe  [S] stop  [L] language  [H] help  [Q] quit"
         ),
     },
@@ -393,7 +441,7 @@ TUI_LABELS: dict[str, dict[str, str]] = {
         "routes_blocked": "{n} блок.",
         "foxyproxy_count": "{n} прокси",
         "keys": (
-            "⌨ [F] fingerprint  [C] cloudflare  [X] foxyproxy  [V] verbose  "
+            "⌨ [F] fingerprint  [C] cloudflare+warp  [X] foxyproxy  [V] verbose  "
             "[P] probe  [S] стоп  [L] язык  [H] помощь  [Q] выход"
         ),
     },
@@ -405,17 +453,23 @@ TUI_HELP: dict[str, list[str]] = {
         "  native       Requests leave directly from your own IP; no proxy is used.",
         "  fingerprint  Only the OpenCode v2 client header set is sent upstream;",
         "               your Authorization / x-api-key still pass through.",
-        "  cloudflare   Browser-shaped headers (Chrome sec-ch-ua / Sec-Fetch plus a",
-        "               rotated User-Agent). Header mimicry cannot change the TLS",
-        "               fingerprint of python-httpx, and an IP block stays an IP block.",
+        "  cloudflare   [C] toggles cloudflare+warp together: browser-shaped headers",
+        "               (Chrome sec-ch-ua / Sec-Fetch plus a rotated User-Agent) AND",
+        "               the WARP egress route. Header mimicry cannot change the TLS",
+        "               fingerprint of python-httpx, so the WARP egress is what",
+        "               actually cures an egress-IP block.",
         "  foxyproxy    Routes are rebuilt live from the FoxyProxy JSON files listed",
         "               in foxyproxy_paths; [X] toggles them without a restart.",
         "  warp         Routes upstream traffic through a Cloudflare WARP egress:",
-        "               the relay registers a WARP device, writes a WireGuard",
-        "               profile and drives a local userspace WireGuard-to-SOCKS5",
-        "               helper (wireproxy by default). This is what",
-        "               jasonxu114514/opencode2api does to survive Cloudflare -",
-        "               header mimicry alone cannot fix an egress-IP block.",
+        "               the relay registers a WARP device, then runs a built-in",
+        "               userspace tunnel (pure-Python WireGuard client +",
+        "               userspace TCP stack + local SOCKS5 listener, adapted",
+        "               from github.com/mpmp666/warp2s5) - no external binary",
+        "               needed. Only the cryptography package and outbound UDP",
+        "               to Cloudflare (ports 2408, 500, 1701, 4500) are",
+        "               required. This is what jasonxu114514/opencode2api does",
+        "               to survive Cloudflare - header mimicry alone cannot",
+        "               fix an egress-IP block.",
         "  user_agents  Every request takes the next User-Agent from the config list",
         "               (round-robin) instead of one fixed OpenCode v2 User-Agent.",
         "  force_ip_family  Bind upstream sockets to a family: keyless access is",
@@ -439,17 +493,21 @@ TUI_HELP: dict[str, list[str]] = {
         "  native       Запросы уходят напрямую с вашего IP, прокси не используется.",
         "  fingerprint  Наверх отправляется только набор заголовков клиента OpenCode v2;",
         "               ваши Authorization / x-api-key по-прежнему проходят.",
-        "  cloudflare   Заголовки настоящего браузера (Chrome sec-ch-ua / Sec-Fetch и",
-        "               ротируемый User-Agent). Мимикрия заголовков не меняет TLS-",
-        "               отпечаток python-httpx, а блок по IP не лечится заголовками.",
+        "  cloudflare   [C] включает cloudflare+warp вместе: заголовки браузера",
+        "               (Chrome sec-ch-ua / Sec-Fetch и ротируемый User-Agent) И",
+        "               WARP-выход. Мимикрия заголовков не меняет TLS-отпечаток",
+        "               python-httpx, поэтому блок по IP лечит именно WARP-выход.",
         "  foxyproxy    Маршруты перестраиваются на лету из JSON-файлов FoxyProxy,",
         "               указанных в foxyproxy_paths; [X] переключает их без перезапуска.",
         "  warp         Направляет трафик через WARP-выход Cloudflare: релей",
-        "               регистрирует WARP-устройство, пишет WireGuard-профиль и",
-        "               запускает локального userspace-помощника WireGuard→SOCKS5",
-        "               (по умолчанию wireproxy). Именно так работает",
-        "               jasonxu114514/opencode2api против Cloudflare - одной",
-        "               мимикрией заголовков блок по IP не вылечить.",
+        "               регистрирует WARP-устройство и запускает встроенный",
+        "               userspace-туннель (чистый Python: WireGuard-клиент +",
+        "               userspace TCP-стек + локальный SOCKS5, по мотивам",
+        "               github.com/mpmp666/warp2s5) - без внешних утилит.",
+        "               Нужны только пакет cryptography и исходящий UDP к",
+        "               Cloudflare (порты 2408, 500, 1701, 4500). Именно так",
+        "               работает jasonxu114514/opencode2api против Cloudflare -",
+        "               одной мимикрией заголовков блок по IP не вылечить.",
         "  user_agents  Каждый запрос берёт следующий User-Agent из списка в конфиге",
         "               (по кругу) вместо одного фиксированного User-Agent OpenCode v2.",
         "  force_ip_family  Привязка сокетов к семейству: keyless-доступ по документации",
@@ -1788,6 +1846,9 @@ def register_warp_account(state_path: Path, logger: RelayLogger) -> dict[str, An
                 "address_v6": interface["addresses"].get("v6", ""),
                 "peer_public_key": peer["public_key"],
                 "endpoint": peer["endpoint"]["host"],
+                # The 3 reserved WireGuard header bytes Cloudflare expects in
+                # every packet are derived from this device field (base64).
+                "client_id": str(device.get("config", {}).get("client_id", "")),
             }
         except (KeyError, IndexError, TypeError) as exc:
             raise WarpError(f"unexpected WARP device config shape: {exc}") from exc
@@ -1890,20 +1951,1753 @@ def verify_warp_exit(
     return True, f"warp={warp_state} egress {fields.get('ip', '?')}"
 
 
+# ---------------------------------------------------------------------------
+# In-process WARP egress: WireGuard client + userspace TCP/IP + SOCKS5.
+#
+# Adapted from mpmp666/warp2s5 (https://github.com/mpmp666/warp2s5), a
+# pure-Python Cloudflare WARP client that exposes a SOCKS5 proxy from a
+# userspace WireGuard tunnel and a userspace IPv4/TCP stack - no root, no
+# TUN device, no external binary.  Reduced to what the relay's single WARP
+# exit needs: IPv4 TCP only (DNS is resolved on the host; the egress IP the
+# upstream sees is the WARP exit either way).  The only new dependency is
+# the `cryptography` package (X25519 + ChaCha20-Poly1305); everything else
+# is the standard library.
+# ---------------------------------------------------------------------------
+
+
+class _WarpLogger:
+    """Adapter so the tunnel components share the relay's RelayLogger."""
+
+    def __init__(self, logger: RelayLogger) -> None:
+        self._logger = logger
+
+    def debug(self, message: str, *args: Any) -> None:
+        self._logger.debug("warp: " + message, *args)
+
+    def info(self, message: str, *args: Any) -> None:
+        self._logger.info("warp: " + message, *args)
+
+    def warning(self, message: str, *args: Any) -> None:
+        self._logger.warning("warp: " + message, *args)
+
+    def error(self, message: str, *args: Any) -> None:
+        self._logger.error("warp: " + message, *args)
+
+
+# WireGuard protocol constants (Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s), the
+# same values the WireGuard whitepaper and wireguard-go use.
+WG_CONSTRUCTION = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+WG_IDENTIFIER = b"WireGuard v1 zx2c4 Jason@zx2c4.com"
+WG_LABEL_MAC1 = b"mac1----"
+
+WG_MSG_INITIATION = 1
+WG_MSG_RESPONSE = 2
+WG_MSG_COOKIE_REPLY = 3
+WG_MSG_TRANSPORT = 4
+
+WG_INITIATION_SIZE = 148
+WG_RESPONSE_SIZE = 92
+WG_TRANSPORT_HEADER = 16
+
+WG_REKEY_AFTER_TIME = 120.0    # initiator rekeys after this many seconds
+WG_REJECT_AFTER_TIME = 180.0   # a session is dead after this many seconds
+WG_REKEY_TIMEOUT = 5.0         # resend a handshake initiation after this
+WG_KEEPALIVE = 25.0            # PersistentKeepalive from the WARP profile
+WG_MAX_HANDSHAKE_ATTEMPTS = 12  # 12 * 5s = 60s before the tunnel gives up
+WG_REPLAY_WINDOW = 128
+
+_WG_CHAIN_KEY = hashlib.blake2s(WG_CONSTRUCTION).digest()
+_WG_INITIAL_HASH = hashlib.blake2s(_WG_CHAIN_KEY + WG_IDENTIFIER).digest()
+
+
+def _wg_hash(*parts: bytes) -> bytes:
+    digest = hashlib.blake2s()
+    for part in parts:
+        digest.update(part)
+    return digest.digest()
+
+
+def _wg_mac(key: bytes, data: bytes, size: int = 16) -> bytes:
+    return hashlib.blake2s(data, key=key, digest_size=size).digest()
+
+
+def _wg_kdf(key: bytes, data: bytes, count: int) -> list[bytes]:
+    """WireGuard's HKDF over BLAKE2s (KDF1/KDF2/KDF3)."""
+    prk = hmac.new(key, data, hashlib.blake2s).digest()
+    out: list[bytes] = []
+    prev = b""
+    for index in range(1, count + 1):
+        prev = hmac.new(prk, prev + bytes([index]), hashlib.blake2s).digest()
+        out.append(prev)
+    return out
+
+
+def _wg_tai64n_now() -> bytes:
+    """12-byte TAI64N timestamp, exactly like wireguard-go's tai64n.Now()."""
+    now = time.time()
+    seconds = int(now)
+    nanos = int((now - seconds) * 1_000_000_000)
+    return struct.pack("!QI", 0x400000000000000A + seconds, nanos)
+
+
+def _wg_dh(private_key: Any, peer_public: bytes) -> bytes:
+    """One X25519 scalar multiplication against raw public key bytes."""
+    return private_key.exchange(X25519PublicKey.from_public_bytes(peer_public))
+
+
+class _ReplayFilter:
+    """Sliding-window replay protection for the 64-bit transport counter."""
+
+    __slots__ = ("highest", "bitmap")
+
+    def __init__(self) -> None:
+        self.highest = -1
+        self.bitmap = 0
+
+    def check(self, counter: int) -> bool:
+        if counter > self.highest:
+            shift = counter - self.highest
+            self.bitmap = (
+                1 if shift >= WG_REPLAY_WINDOW else ((self.bitmap << shift) | 1)
+            )
+            self.highest = counter
+            return True
+        delta = self.highest - counter
+        if delta >= WG_REPLAY_WINDOW:
+            return False
+        bit = 1 << delta
+        if self.bitmap & bit:
+            return False
+        self.bitmap |= bit
+        return True
+
+
+class _WarpKeypair:
+    """One established WireGuard transport session."""
+
+    __slots__ = (
+        "local_index",
+        "remote_index",
+        "send",
+        "recv",
+        "send_counter",
+        "replay",
+        "created",
+        "last_send",
+        "last_recv",
+        "reserved",
+    )
+
+    def __init__(
+        self,
+        local_index: int,
+        remote_index: int,
+        send_key: bytes,
+        recv_key: bytes,
+        reserved: bytes,
+    ) -> None:
+        self.local_index = local_index
+        self.remote_index = remote_index
+        self.send = ChaCha20Poly1305(send_key)
+        self.recv = ChaCha20Poly1305(recv_key)
+        self.send_counter = 0
+        self.replay = _ReplayFilter()
+        self.created = time.monotonic()
+        self.last_send = 0.0
+        self.last_recv = 0.0
+        self.reserved = reserved
+
+    @property
+    def age(self) -> float:
+        return time.monotonic() - self.created
+
+    def needs_rekey(self) -> bool:
+        return self.age > WG_REKEY_AFTER_TIME
+
+    def is_dead(self) -> bool:
+        return self.age > WG_REJECT_AFTER_TIME
+
+    def encrypt(self, payload: bytes) -> bytes:
+        counter = self.send_counter
+        self.send_counter += 1
+        # AEAD nonce: 4 zero bytes followed by the little-endian counter.
+        nonce = struct.pack("<Q", counter) + b"\x00\x00\x00\x00"
+        header = (
+            bytes((WG_MSG_TRANSPORT,))
+            + self.reserved
+            + struct.pack("<IQ", self.remote_index, counter)
+        )
+        self.last_send = time.monotonic()
+        return header + self.send.encrypt(nonce, payload, b"")
+
+    def decrypt(self, packet: bytes) -> Optional[bytes]:
+        if len(packet) < WG_TRANSPORT_HEADER + 16:
+            return None
+        receiver, counter = struct.unpack_from("<IQ", packet, 4)
+        if receiver != self.local_index:
+            return None
+        if not self.replay.check(counter):
+            return None
+        nonce = struct.pack("<Q", counter) + b"\x00\x00\x00\x00"
+        try:
+            payload = self.recv.decrypt(nonce, packet[WG_TRANSPORT_HEADER:], b"")
+        except Exception:
+            return None
+        self.last_recv = time.monotonic()
+        return payload
+
+
+def _wg_handshake_initiation(
+    static_private: Any,
+    peer_public: bytes,
+    ephemeral: Any,
+    reserved: bytes,
+    local_index: int,
+) -> tuple[bytes, bytes, bytes]:
+    """Build a WireGuard handshake initiation (Noise IK, zero preshared key).
+
+    Returns ``(message, chain_key, hash)``; the last two are the Noise state
+    the handshake response has to be mixed into.
+    """
+    chain_key = _WG_CHAIN_KEY
+    handshake_hash = _WG_INITIAL_HASH
+    raw = serialization.Encoding.Raw
+    raw_pub = serialization.PublicFormat.Raw
+    ephemeral_public = ephemeral.public_key().public_bytes(raw, raw_pub)
+    static_public = static_private.public_key().public_bytes(raw, raw_pub)
+
+    handshake_hash = _wg_hash(handshake_hash, peer_public)      # HASH(h || Spub_r)
+    chain_key = _wg_kdf(chain_key, ephemeral_public, 1)[0]      # mix Epub_i
+    handshake_hash = _wg_hash(handshake_hash, ephemeral_public)
+
+    chain_key, key = _wg_kdf(chain_key, _wg_dh(ephemeral, peer_public), 2)
+    encrypted_static = ChaCha20Poly1305(key).encrypt(
+        b"\x00" * 12, static_public, handshake_hash
+    )
+    handshake_hash = _wg_hash(handshake_hash, encrypted_static)
+
+    chain_key, key = _wg_kdf(chain_key, _wg_dh(static_private, peer_public), 2)
+    encrypted_timestamp = ChaCha20Poly1305(key).encrypt(
+        b"\x00" * 12, _wg_tai64n_now(), handshake_hash
+    )
+    handshake_hash = _wg_hash(handshake_hash, encrypted_timestamp)
+
+    message = (
+        bytes((WG_MSG_INITIATION,))
+        + reserved
+        + struct.pack("<I", local_index)
+        + ephemeral_public
+        + encrypted_static
+        + encrypted_timestamp
+    )
+    message += _wg_mac(_wg_hash(WG_LABEL_MAC1, peer_public), message)
+    message += b"\x00" * 16  # mac2
+    if len(message) != WG_INITIATION_SIZE:
+        raise WarpError("internal error: bad handshake initiation size")
+    return message, chain_key, handshake_hash
+
+
+class _UdpProtocol(asyncio.DatagramProtocol):
+    def __init__(self, tunnel: "WireGuardTunnel") -> None:
+        self.tunnel = tunnel
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:
+        self.tunnel._on_datagram(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        self.tunnel.log.debug("udp socket error: %s", exc)
+
+
+class WireGuardTunnel:
+    """WireGuard (Noise IKpsk2) client tunnel towards a WARP endpoint.
+
+    Handshake initiations race every configured endpoint (the anycast WARP
+    endpoint listens on UDP 2408 plus a handful of alternates); transport
+    data goes to the endpoint that actually answered.  Keepalives, rekeying,
+    session expiry and handshake retries follow the WireGuard protocol
+    timers, the same way wireguard-go and warp2s5 run them.
+    """
+
+    def __init__(
+        self,
+        private_key: bytes,
+        peer_public_key: bytes,
+        reserved: bytes,
+        endpoints: list,
+        *,
+        keepalive: float = WG_KEEPALIVE,
+        queue_size: int = 256,
+        logger: Optional[_WarpLogger] = None,
+    ) -> None:
+        self.static_private = X25519PrivateKey.from_private_bytes(private_key)
+        self.static_public = self.static_private.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        self.peer_public = peer_public_key
+        self.reserved = (reserved + b"\x00\x00\x00")[:3]
+        self.endpoints = list(endpoints)
+        self.on_ip: Optional[Callable[[bytes], None]] = None
+        self.keepalive = keepalive
+        self.queue_size = queue_size
+        self.log = logger or _WarpLogger(RelayLogger(False))
+
+        self._transport: Optional[asyncio.DatagramTransport] = None
+        self._active: Optional[tuple] = None
+        self._pending_chain_key: Optional[bytes] = None
+        self._pending_hash: Optional[bytes] = None
+        self._pending_ephemeral: Any = None
+        self._pending_index = 0
+        self._pending_sent_at = 0.0
+        self._attempts = 0
+        self._keypairs: dict = {}
+        self._current: Optional[_WarpKeypair] = None
+        self._next_index = int.from_bytes(os.urandom(4), "little") | 1
+        self._queue: list = []
+        self._timer_task: Optional[asyncio.Task] = None
+        self._closed = False
+        self.handshakes = 0
+
+    async def start(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._transport, _ = await loop.create_datagram_endpoint(
+            lambda: _UdpProtocol(self), local_addr=("0.0.0.0", 0)
+        )
+        self._timer_task = asyncio.create_task(self._timer_loop())
+        self._initiate_handshake()
+
+    async def stop(self) -> None:
+        self._closed = True
+        if self._timer_task is not None:
+            self._timer_task.cancel()
+            try:
+                await self._timer_task
+            except Exception:
+                pass
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
+
+    # ------------------------------------------------------------ handshake
+    def _new_index(self) -> int:
+        self._next_index = (self._next_index + 1) & 0xFFFFFFFF
+        return self._next_index
+
+    def _initiate_handshake(self) -> None:
+        if self._closed or not self.endpoints or self._transport is None:
+            return
+        self._pending_index = self._new_index()
+        self._pending_ephemeral = X25519PrivateKey.generate()
+        message, chain_key, handshake_hash = _wg_handshake_initiation(
+            self.static_private,
+            self.peer_public,
+            self._pending_ephemeral,
+            self.reserved,
+            self._pending_index,
+        )
+        self._pending_chain_key = chain_key
+        self._pending_hash = handshake_hash
+        self._pending_sent_at = time.monotonic()
+        self._attempts += 1
+        for endpoint in self.endpoints:
+            self._transport.sendto(message, endpoint)
+        self.log.debug(
+            "sent handshake initiation #%d (index %d)",
+            self._attempts,
+            self._pending_index,
+        )
+
+    def _consume_response(self, packet: bytes, addr: Any) -> None:
+        if self._pending_ephemeral is None or len(packet) != WG_RESPONSE_SIZE:
+            return
+        sender, receiver = struct.unpack_from("<II", packet, 4)
+        if receiver != self._pending_index:
+            return
+        # mac1 authenticates the responder against our static public key.
+        expected_mac1 = _wg_mac(
+            _wg_hash(WG_LABEL_MAC1, self.static_public), packet[:-32]
+        )
+        if not hmac.compare_digest(expected_mac1, packet[-32:-16]):
+            self.log.debug("handshake response with bad mac1, ignoring")
+            return
+
+        ephemeral = packet[12:44]
+        empty = packet[44:60]
+        chain = self._pending_chain_key
+        handshake_hash = _wg_hash(self._pending_hash, ephemeral)
+        chain = _wg_kdf(chain, ephemeral, 1)[0]
+        try:
+            chain = _wg_kdf(chain, _wg_dh(self._pending_ephemeral, ephemeral), 1)[0]
+            chain = _wg_kdf(chain, _wg_dh(self.static_private, ephemeral), 1)[0]
+        except ValueError:
+            self.log.debug("handshake response contained an invalid ephemeral key")
+            return
+        chain, tau, key = _wg_kdf(chain, bytes(32), 3)  # zero preshared key
+        handshake_hash = _wg_hash(handshake_hash, tau)
+        try:
+            if ChaCha20Poly1305(key).decrypt(b"\x00" * 12, empty, handshake_hash) != b"":
+                return
+        except Exception:
+            self.log.debug("handshake response failed to authenticate")
+            return
+        del handshake_hash
+
+        send_key, recv_key = _wg_kdf(chain, b"", 2)
+        keypair = _WarpKeypair(
+            self._pending_index, sender, send_key, recv_key, self.reserved
+        )
+        previous = self._current
+        self._keypairs[keypair.local_index] = keypair
+        self._current = keypair
+        # Keep at most the previous session so its late packets still decrypt.
+        for index in list(self._keypairs):
+            other = self._keypairs[index]
+            if other is not previous and other is not keypair:
+                del self._keypairs[index]
+        self._active = (str(addr[0]), int(addr[1]))
+        self._pending_ephemeral = None
+        self._attempts = 0
+        self.handshakes += 1
+        self.log.info(
+            "WARP handshake complete via %s - session index %d",
+            self._active,
+            keypair.local_index,
+        )
+        self._send_transport(b"")  # confirm the session like every WG client
+        self._flush_queue()
+        self.ready.set()
+
+    # ----------------------------------------------------------------- data
+    def send_ip(self, packet: bytes) -> None:
+        """Send one raw IPv4 packet through the tunnel (queues while connecting)."""
+        keypair = self._current
+        if keypair is None or keypair.is_dead():
+            if len(self._queue) < self.queue_size:
+                self._queue.append(packet)
+            if self._pending_ephemeral is None and not self._closed:
+                self._initiate_handshake()
+            return
+        self._send_transport(packet, keypair)
+
+    def _send_transport(
+        self, payload: bytes, keypair: Optional[_WarpKeypair] = None
+    ) -> None:
+        keypair = keypair or self._current
+        if keypair is None or self._transport is None:
+            return
+        message = keypair.encrypt(payload)
+        endpoint = self._active
+        if endpoint is not None:
+            self._transport.sendto(message, endpoint)
+
+    def _flush_queue(self) -> None:
+        queue, self._queue = self._queue, []
+        for packet in queue:
+            self.send_ip(packet)
+
+    def _on_datagram(self, data: bytes, addr: Any) -> None:
+        if not data:
+            return
+        message_type = data[0]
+        if message_type == WG_MSG_RESPONSE:
+            self._consume_response(data, addr)
+        elif message_type == WG_MSG_TRANSPORT:
+            self._handle_transport(data, addr)
+        elif message_type == WG_MSG_COOKIE_REPLY:
+            self.log.warning(
+                "WARP endpoint sent a cookie reply (rate limiting); "
+                "the handshake will be retried"
+            )
+        else:
+            self.log.debug("ignoring unknown wireguard message type %d", message_type)
+
+    def _handle_transport(self, packet: bytes, addr: Any) -> None:
+        receiver = struct.unpack_from("<I", packet, 4)[0]
+        keypair = self._keypairs.get(receiver)
+        if keypair is None:
+            return
+        payload = keypair.decrypt(packet)
+        if payload is None:
+            return
+        if self._active is None:
+            self._active = (str(addr[0]), int(addr[1]))
+        if payload and self.on_ip is not None:
+            try:
+                self.on_ip(payload)
+            except Exception:
+                self.log.debug("error while handling a tunnel packet")
+
+    # --------------------------------------------------------------- timers
+    async def _timer_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(0.25)
+                now = time.monotonic()
+                keypair = self._current
+                if keypair is not None and keypair.is_dead():
+                    self.log.debug("transport session expired, re-handshaking")
+                    self._current = None
+                    self.ready.clear()
+                    keypair = None
+                if self._pending_ephemeral is not None:
+                    if now - self._pending_sent_at > WG_REKEY_TIMEOUT:
+                        if self._attempts >= WG_MAX_HANDSHAKE_ATTEMPTS:
+                            self.log.warning(
+                                "WARP handshake gave up after %d attempt(s); "
+                                "check whether your network allows outbound UDP "
+                                "to Cloudflare (ports 2408, 500, 1701, 4500)",
+                                self._attempts,
+                            )
+                            self._pending_ephemeral = None
+                            self._attempts = 0
+                        else:
+                            self._initiate_handshake()
+                elif keypair is None or keypair.needs_rekey():
+                    self._initiate_handshake()
+                if self._current is not None and self.keepalive > 0:
+                    if (
+                        now - max(self._current.last_send, self._current.created)
+                        >= self.keepalive
+                    ):
+                        self._send_transport(b"")
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self.log.error(
+                "wireguard timer loop crashed: %s: %s", exc.__class__.__name__, exc
+            )
+
+    @property
+    def ready(self) -> asyncio.Event:
+        # Lazily created so the tunnel can be constructed off the loop thread.
+        if not hasattr(self, "_ready_event"):
+            self._ready_event = asyncio.Event()
+        return self._ready_event
+
+
+# ---------------------------------------------------------------------------
+# Raw IPv4 / TCP packet helpers (userspace, no sockets involved).
+# ---------------------------------------------------------------------------
+
+IPPROTO_ICMP = 1
+IPPROTO_TCP = 6
+
+TCP_FIN = 0x01
+TCP_SYN = 0x02
+TCP_RST = 0x04
+TCP_PSH = 0x08
+TCP_ACK = 0x10
+
+TCP_OPT_MSS = 2
+TCP_OPT_WINDOW_SCALE = 3
+
+IPV4_HEADER_LEN = 20
+TCP_HEADER_LEN = 20
+SEQ_MASK = 0xFFFFFFFF
+
+
+def _ip_checksum(data: bytes) -> int:
+    """Internet checksum (RFC 1071) over ``data``."""
+    if len(data) & 1:
+        data += b"\x00"
+    total = 0
+    for value in struct.unpack("!%dH" % (len(data) // 2), data):
+        total += value
+    total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def ipv4_pack(src: bytes, dst: bytes, proto: int, payload: bytes) -> bytes:
+    """Build an IPv4 packet (DF set; the tunnel MTU keeps packets unfragmented)."""
+    header = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,
+        0,
+        IPV4_HEADER_LEN + len(payload),
+        0,
+        0x4000,
+        64,
+        proto,
+        0,
+        src,
+        dst,
+    )
+    header = header[:10] + struct.pack("!H", _ip_checksum(header)) + header[12:]
+    return header + payload
+
+
+def ipv4_parse(pkt: bytes) -> Optional[tuple]:
+    """Parse an IPv4 packet; returns ``(src, dst, proto, payload)`` or None."""
+    if len(pkt) < IPV4_HEADER_LEN or pkt[0] >> 4 != 4:
+        return None
+    ihl = (pkt[0] & 0x0F) * 4
+    if ihl < IPV4_HEADER_LEN or len(pkt) < ihl:
+        return None
+    total_len = struct.unpack_from("!H", pkt, 2)[0]
+    if total_len > len(pkt):
+        total_len = len(pkt)
+    return pkt[12:16], pkt[16:20], pkt[9], pkt[ihl:total_len]
+
+
+class TcpSegment(NamedTuple):
+    sport: int
+    dport: int
+    seq: int
+    ack: int
+    flags: int
+    window: int
+    payload: bytes
+    options: bytes
+
+
+def tcp_parse(payload: bytes) -> Optional[TcpSegment]:
+    if len(payload) < TCP_HEADER_LEN:
+        return None
+    sport, dport, seq, ack, offset_flags, window = struct.unpack_from(
+        "!HHIIHH", payload, 0
+    )
+    header_len = (offset_flags >> 12) * 4
+    if header_len < TCP_HEADER_LEN or len(payload) < header_len:
+        return None
+    return TcpSegment(
+        sport=sport,
+        dport=dport,
+        seq=seq,
+        ack=ack,
+        flags=offset_flags & 0x01FF,
+        window=window,
+        payload=payload[header_len:],
+        options=payload[TCP_HEADER_LEN:header_len],
+    )
+
+
+def tcp_pack(
+    sport: int,
+    dport: int,
+    seq: int,
+    ack: int,
+    flags: int,
+    window: int,
+    src_ip: bytes,
+    dst_ip: bytes,
+    payload: bytes = b"",
+    options: bytes = b"",
+) -> bytes:
+    if len(options) % 4:
+        options += b"\x00" * (4 - len(options) % 4)
+    offset = (TCP_HEADER_LEN + len(options)) // 4
+    header = struct.pack(
+        "!HHIIHHHH",
+        sport,
+        dport,
+        seq & 0xFFFFFFFF,
+        ack & 0xFFFFFFFF,
+        (offset << 12) | (flags & 0x01FF),
+        window & 0xFFFF,
+        0,
+        0,
+    )
+    segment = header + options + payload
+    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, IPPROTO_TCP, len(segment))
+    csum = _ip_checksum(pseudo + segment)
+    return segment[:16] + struct.pack("!H", csum) + segment[18:]
+
+
+def parse_tcp_options(options: bytes) -> dict:
+    """Decode the TCP options we care about (MSS / window scale)."""
+    out: dict = {}
+    i = 0
+    end = len(options)
+    while i < end:
+        kind = options[i]
+        if kind == 0:
+            break
+        if kind == 1:
+            i += 1
+            continue
+        if i + 1 >= end:
+            break
+        length = options[i + 1]
+        if length < 2 or i + length > end:
+            break
+        body = options[i + 2 : i + length]
+        if kind == TCP_OPT_MSS and len(body) == 2:
+            out["mss"] = struct.unpack("!H", body)[0]
+        elif kind == TCP_OPT_WINDOW_SCALE and len(body) == 1:
+            out["wscale"] = body[0]
+        i += length
+    return out
+
+
+def build_tcp_options(mss: Optional[int] = None, wscale: Optional[int] = None) -> bytes:
+    opts = b""
+    if mss is not None:
+        opts += struct.pack("!BBH", TCP_OPT_MSS, 4, mss)
+    if wscale is not None:
+        opts += struct.pack("!BBB", TCP_OPT_WINDOW_SCALE, 3, wscale)
+    return opts
+
+
+def ipv4_to_bytes(addr: str) -> bytes:
+    return bytes(int(part) for part in addr.split("."))
+
+
+def bytes_to_ipv4(addr: bytes) -> str:
+    return ".".join(str(byte) for byte in addr)
+
+
+# ---------------------------------------------------------------------------
+# Userspace client TCP over the tunnel: handshake, sliding send window,
+# congestion window, retransmission, out-of-order reassembly, zero window
+# probing and half close, driven from one asyncio timer (warp2s5 ipstack).
+# ---------------------------------------------------------------------------
+
+TCP_TIMER_INTERVAL = 0.02
+TCP_MAX_OOO_SEGMENTS = 64
+
+TCP_CLOSED = "CLOSED"
+TCP_SYN_SENT = "SYN_SENT"
+TCP_ESTABLISHED = "ESTABLISHED"
+TCP_FIN_WAIT_1 = "FIN_WAIT_1"
+TCP_FIN_WAIT_2 = "FIN_WAIT_2"
+TCP_CLOSE_WAIT = "CLOSE_WAIT"
+TCP_LAST_ACK = "LAST_ACK"
+
+
+def _seq_lt(a: int, b: int) -> bool:
+    return ((a - b) & SEQ_MASK) >= 0x80000000
+
+
+def _seq_le(a: int, b: int) -> bool:
+    return a == b or _seq_lt(a, b)
+
+
+def _seq_gt(a: int, b: int) -> bool:
+    return _seq_lt(b, a)
+
+
+def _seq_ge(a: int, b: int) -> bool:
+    return not _seq_lt(a, b)
+
+
+class _SentSegment:
+    __slots__ = ("seq", "flags", "payload", "first_sent", "last_sent", "retries", "end")
+
+    def __init__(self, seq: int, flags: int, payload: bytes, now: float) -> None:
+        self.seq = seq
+        self.flags = flags
+        self.payload = payload
+        self.first_sent = now
+        self.last_sent = now
+        self.retries = 0
+        self.end = (
+            seq + len(payload) + (1 if flags & (TCP_SYN | TCP_FIN) else 0)
+        ) & SEQ_MASK
+
+
+class TcpConnection:
+    """A client side TCP connection living inside the WARP tunnel."""
+
+    RX_BUFFER = 1 << 20       # receive buffer we advertise (window scaled)
+    MY_WSCALE = 7             # window scale we announce
+    IDLE_TIMEOUT = 600.0
+    CLOSE_TIMEOUT = 5.0
+    MAX_RETRIES = 12
+
+    def __init__(
+        self, stack: "WarpIPStack", dst_ip: str, dst_port: int, src_port: int
+    ) -> None:
+        self.stack = stack
+        self.dst_ip = dst_ip
+        self.dst_ip_b = ipv4_to_bytes(dst_ip)
+        self.dst_port = dst_port
+        self.src_port = src_port
+
+        self.state = TCP_CLOSED
+        self.iss = struct.unpack("<I", os.urandom(4))[0]
+        self.snd_una = self.iss
+        self.snd_nxt = self.iss
+        self.snd_wnd = 65535
+        self.rcv_nxt = 0
+        self.peer_mss = 1220
+        self.peer_wscale = 0
+        self.cwnd = 10 * 1220
+        self.ssthresh = 1 << 30
+        self.srtt: Optional[float] = None
+        self.rttvar: Optional[float] = None
+        self.rto = 1.0
+        self.backoff = 1.0
+
+        self.unacked: list = []
+        self.ooo: dict = {}
+        self.rx = bytearray()
+        self._rx_event = asyncio.Event()
+        self._tx_event = asyncio.Event()
+        self._connected = asyncio.Event()
+        self._closed_event = asyncio.Event()
+        self._error: Optional[BaseException] = None
+        self._eof = False
+        self._peer_fin = False
+        self._fin_sent = False
+        self._fin_acked = False
+        self._dup_acks = 0
+        self._send_lock = asyncio.Lock()
+        self.started = time.monotonic()
+        self.last_activity = self.started
+        self.bytes_sent = 0
+        self.bytes_received = 0
+        self.retransmits = 0
+
+    # -------------------------------------------------------------- helpers
+    @property
+    def key(self) -> tuple:
+        return (self.dst_ip, self.dst_port, self.src_port)
+
+    @property
+    def closed(self) -> bool:
+        return self.state == TCP_CLOSED
+
+    def _fail(self, exc: BaseException) -> None:
+        if self._error is None:
+            self._error = exc
+        self._rx_event.set()
+        self._tx_event.set()
+        self._connected.set()
+
+    def _advertised_window(self) -> int:
+        free = max(0, self.RX_BUFFER - len(self.rx))
+        return min(0xFFFF, free >> self.MY_WSCALE)
+
+    def _flight(self) -> int:
+        return (self.snd_nxt - self.snd_una) & SEQ_MASK
+
+    def _emit(
+        self,
+        seq: int,
+        flags: int,
+        payload: bytes = b"",
+        options: bytes = b"",
+        window: Optional[int] = None,
+    ) -> None:
+        window = self._advertised_window() if window is None else window
+        segment = tcp_pack(
+            self.src_port,
+            self.dst_port,
+            seq,
+            self.rcv_nxt,
+            flags,
+            window,
+            self.stack.local_ip_bytes,
+            self.dst_ip_b,
+            payload,
+            options,
+        )
+        self.stack._send_tcp(self.dst_ip_b, segment)
+        self.last_activity = time.monotonic()
+        if payload or flags & (TCP_SYN | TCP_FIN):
+            now = self.last_activity
+            record = _SentSegment(seq, flags, payload, now)
+            self.unacked.append(record)
+            self.snd_nxt = record.end
+            if payload:
+                self.bytes_sent += len(payload)
+
+    def _retransmit(self, record: _SentSegment, now: float) -> None:
+        segment = tcp_pack(
+            self.src_port,
+            self.dst_port,
+            record.seq,
+            self.rcv_nxt,
+            record.flags,
+            self._advertised_window(),
+            self.stack.local_ip_bytes,
+            self.dst_ip_b,
+            record.payload,
+        )
+        self.stack._send_tcp(self.dst_ip_b, segment)
+        record.last_sent = now
+        record.retries += 1
+        self.retransmits += 1
+        self.backoff = min(self.backoff * 2, 32.0)
+
+    # -------------------------------------------------------------- connect
+    async def connect(self, timeout: float = 10.0) -> "TcpConnection":
+        self.state = TCP_SYN_SENT
+        options = build_tcp_options(mss=self.stack.mss, wscale=self.MY_WSCALE)
+        self._emit(self.iss, TCP_SYN, options=options)
+        try:
+            await asyncio.wait_for(self._connected.wait(), timeout)
+        except asyncio.TimeoutError:
+            self._fail(TimeoutError(f"connect to {self.dst_ip}:{self.dst_port} timed out"))
+            raise
+        if self._error is not None:
+            raise self._error
+        return self
+
+    # ----------------------------------------------------------------- data
+    async def send(self, data: bytes) -> None:
+        if not data:
+            return
+        view = memoryview(data)
+        offset = 0
+        last_probe = 0.0
+        async with self._send_lock:
+            while offset < len(view):
+                if self._error is not None:
+                    raise self._error
+                if self.state in (TCP_CLOSED, TCP_FIN_WAIT_2, TCP_LAST_ACK):
+                    raise ConnectionError("connection is closing")
+                allowed = min(self.cwnd, max(self.snd_wnd, 0)) - self._flight()
+                if allowed <= 0:
+                    now = time.monotonic()
+                    if self.snd_wnd <= 0 and now - last_probe > 1.0:
+                        # zero window probe: send a single byte past the window
+                        self._emit(self.snd_nxt, TCP_ACK | TCP_PSH, bytes(view[offset : offset + 1]))
+                        offset += 1
+                        last_probe = now
+                        continue
+                    await self._wait_tx_space()
+                    continue
+                chunk = view[offset : offset + min(allowed, self.peer_mss)]
+                self._emit(self.snd_nxt, TCP_ACK | TCP_PSH, bytes(chunk))
+                offset += len(chunk)
+
+    async def _wait_tx_space(self) -> None:
+        self._tx_event.clear()
+        try:
+            await asyncio.wait_for(self._tx_event.wait(), 0.5)
+        except asyncio.TimeoutError:
+            pass
+
+    async def recv(self, max_bytes: int = 65536) -> bytes:
+        while True:
+            if self.rx:
+                data = bytes(self.rx[:max_bytes])
+                del self.rx[: len(data)]
+                return data
+            if self._error is not None:
+                raise self._error
+            if self._eof:
+                return b""
+            self._rx_event.clear()
+            await self._rx_event.wait()
+
+    async def close(self) -> None:
+        """Graceful close: send FIN and wait (briefly) for the peer's FIN."""
+        if self.state == TCP_CLOSED:
+            return
+        if self._error is not None:
+            self.abort()
+            return
+        if not self._fin_sent:
+            self._fin_sent = True
+            if self.state in (TCP_ESTABLISHED, TCP_FIN_WAIT_1):
+                self._emit(self.snd_nxt, TCP_ACK | TCP_FIN)
+                self.state = TCP_FIN_WAIT_1
+            elif self.state == TCP_CLOSE_WAIT:
+                self._emit(self.snd_nxt, TCP_ACK | TCP_FIN)
+                self.state = TCP_LAST_ACK
+        deadline = time.monotonic() + self.CLOSE_TIMEOUT
+        while time.monotonic() < deadline:
+            self._maybe_closed()
+            if self._fin_acked and self._peer_fin:
+                break
+            if self._error is not None:
+                break
+            self._closed_event.clear()
+            try:
+                await asyncio.wait_for(self._closed_event.wait(), 0.2)
+            except asyncio.TimeoutError:
+                pass
+        self._teardown()
+
+    def _maybe_closed(self) -> None:
+        if self._fin_sent and self._fin_acked and self._peer_fin:
+            self._closed_event.set()
+
+    def abort(self, exc: Optional[BaseException] = None) -> None:
+        """Hard close - send RST when the connection was established."""
+        if exc is not None and self._error is None:
+            self._error = exc
+        if self.state not in (TCP_CLOSED, TCP_SYN_SENT):
+            try:
+                self._emit(self.snd_nxt, TCP_ACK | TCP_RST)
+            except Exception:
+                pass
+        self._teardown()
+
+    def _teardown(self) -> None:
+        self.state = TCP_CLOSED
+        self.unacked.clear()
+        self.ooo.clear()
+        self.stack._forget(self)
+        self._rx_event.set()
+        self._tx_event.set()
+        self._connected.set()
+        self._closed_event.set()
+
+    # ------------------------------------------------------ inbound packets
+    def _on_segment(self, seg: TcpSegment) -> None:
+        now = time.monotonic()
+        self.last_activity = now
+        if self.state == TCP_CLOSED:
+            return
+
+        if seg.flags & TCP_RST:
+            self._fail(
+                ConnectionResetError(f"{self.dst_ip}:{self.dst_port} reset the connection")
+            )
+            self._teardown()
+            return
+
+        if seg.flags & TCP_ACK:
+            self._handle_ack(seg, now)
+
+        if seg.flags & TCP_SYN and self.state == TCP_SYN_SENT:
+            self._handle_syn_ack(seg)
+            return
+
+        if self.state == TCP_SYN_SENT:
+            return
+
+        payload = seg.payload
+        fin = bool(seg.flags & TCP_FIN)
+        if payload:
+            self._handle_data(seg.seq, payload, fin)
+        elif fin:
+            self._handle_fin(seg.seq)
+
+        if payload or fin or (seg.flags & (TCP_SYN | TCP_FIN)):
+            self._send_ack()
+
+    def _handle_syn_ack(self, seg: TcpSegment) -> None:
+        if not (seg.flags & TCP_ACK) or _seq_gt(seg.ack, self.snd_nxt):
+            return
+        options = parse_tcp_options(seg.options)
+        self.peer_mss = max(256, min(options.get("mss", 536), self.stack.mss))
+        self.peer_wscale = min(options.get("wscale", 0), 14)
+        self.snd_wnd = seg.window << self.peer_wscale
+        self.rcv_nxt = (seg.seq + 1) & SEQ_MASK
+        self.snd_una = seg.ack
+        self.state = TCP_ESTABLISHED
+        # our SYN is acknowledged now
+        self.unacked = [
+            record for record in self.unacked if _seq_gt(record.end, self.snd_una)
+        ]
+        self.cwnd = min(self.cwnd, 10 * self.peer_mss)
+        self._emit(self.snd_nxt, TCP_ACK)
+        self._connected.set()
+        self._tx_event.set()
+
+    def _handle_ack(self, seg: TcpSegment, now: float) -> None:
+        ack = seg.ack
+        if _seq_gt(ack, self.snd_nxt):
+            return  # invalid ack, ignore
+        if _seq_gt(ack, self.snd_una):
+            newly_acked = (ack - self.snd_una) & SEQ_MASK
+            # RTT sampling (Karn's algorithm: only never-retransmitted segments)
+            while self.unacked and _seq_le(self.unacked[0].end, ack):
+                record = self.unacked.pop(0)
+                if record.retries == 0:
+                    sample = now - record.first_sent
+                    if self.srtt is None:
+                        self.srtt, self.rttvar = sample, sample / 2
+                    else:
+                        self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - sample)
+                        self.srtt = 0.875 * self.srtt + 0.125 * sample
+                    self.rto = min(6.0, max(0.2, self.srtt + 4 * self.rttvar))
+            if self.unacked and _seq_gt(ack, self.unacked[0].seq):
+                # partial ack: trim the head segment
+                head = self.unacked[0]
+                delta = (ack - head.seq) & SEQ_MASK
+                if delta < len(head.payload):
+                    head.payload = head.payload[delta:]
+                    head.seq = ack
+                    head.end = (head.seq + len(head.payload)) & SEQ_MASK
+            self.snd_una = ack
+            self.backoff = 1.0
+            self._dup_acks = 0
+            # congestion control
+            if self.cwnd < self.ssthresh:
+                self.cwnd += newly_acked
+            else:
+                self.cwnd += max(1, (self.peer_mss * newly_acked) // max(self.cwnd, 1))
+            self.cwnd = min(self.cwnd, 1 << 20)
+            self._tx_event.set()
+            if self._fin_sent and _seq_ge(self.snd_una, self.snd_nxt):
+                self._fin_acked = True
+                if self.state == TCP_FIN_WAIT_1:
+                    self.state = TCP_FIN_WAIT_2
+                self._maybe_closed()
+        elif ack == self.snd_una and not seg.payload and not (seg.flags & (TCP_SYN | TCP_FIN)):
+            self._dup_acks += 1
+            if self._dup_acks == 3 and self.unacked:
+                # fast retransmit
+                self.ssthresh = max(self.cwnd // 2, 2 * self.peer_mss)
+                self.cwnd = self.ssthresh + 3 * self.peer_mss
+                self._retransmit(self.unacked[0], now)
+        self.snd_wnd = seg.window << self.peer_wscale
+        if self.snd_wnd > 0:
+            self._tx_event.set()
+
+    def _handle_data(self, seq: int, payload: bytes, fin: bool) -> None:
+        if seq == self.rcv_nxt:
+            self._deliver(payload, fin)
+            self._drain_ooo()
+        elif _seq_lt(seq, self.rcv_nxt):
+            # overlapping retransmission: keep only the new tail
+            offset = (self.rcv_nxt - seq) & SEQ_MASK
+            if offset < len(payload):
+                self._deliver(payload[offset:], fin)
+                self._drain_ooo()
+        else:
+            if len(self.ooo) < TCP_MAX_OOO_SEGMENTS:
+                self.ooo[seq] = (payload, fin)
+
+    def _deliver(self, payload: bytes, fin: bool) -> None:
+        if payload:
+            self.rx += payload
+            self.bytes_received += len(payload)
+            self.rcv_nxt = (self.rcv_nxt + len(payload)) & SEQ_MASK
+            self._rx_event.set()
+        if fin:
+            self.rcv_nxt = (self.rcv_nxt + 1) & SEQ_MASK
+            self._peer_fin = True
+            self._eof = True
+            self._rx_event.set()
+            if not self._fin_sent and self.state == TCP_ESTABLISHED:
+                self.state = TCP_CLOSE_WAIT
+            self._maybe_closed()
+
+    def _handle_fin(self, seq: int) -> None:
+        if seq == self.rcv_nxt:
+            self._deliver(b"", True)
+            self._drain_ooo()
+        elif _seq_gt(seq, self.rcv_nxt):
+            if len(self.ooo) < TCP_MAX_OOO_SEGMENTS:
+                self.ooo[seq] = (b"", True)
+
+    def _drain_ooo(self) -> None:
+        progressed = True
+        while progressed:
+            progressed = False
+            entry = self.ooo.pop(self.rcv_nxt, None)
+            if entry is not None:
+                self._deliver(entry[0], entry[1])
+                progressed = True
+
+    def _send_ack(self) -> None:
+        self._emit(self.snd_nxt, TCP_ACK)
+
+    # --------------------------------------------------------------- timers
+    def poke(self, now: float) -> None:
+        """A fresh tunnel appeared: retransmit immediately instead of backing off."""
+        self.backoff = 1.0
+        self.rto = min(self.rto, 1.0)
+        if self.cwnd < 4 * self.peer_mss:
+            self.cwnd = 4 * self.peer_mss
+        if self.unacked:
+            self._retransmit(self.unacked[0], now)
+            self.last_activity = now
+
+    def _on_timer(self, now: float) -> None:
+        if self.state == TCP_CLOSED:
+            return
+        if self.state == TCP_SYN_SENT:
+            if now - self.started > 30:
+                self._fail(TimeoutError("connect timed out"))
+            elif self.unacked and now - self.unacked[0].last_sent > min(2.0, self.rto):
+                self._retransmit(self.unacked[0], now)
+                if self.unacked[0].retries > self.MAX_RETRIES:
+                    self._fail(
+                        TimeoutError(f"no response from {self.dst_ip}:{self.dst_port}")
+                    )
+            return
+
+        if self.unacked:
+            head = self.unacked[0]
+            if now - head.last_sent > min(self.rto * self.backoff, 8.0):
+                self.ssthresh = max(self.cwnd // 2, 2 * self.peer_mss)
+                self.cwnd = self.peer_mss
+                self._retransmit(head, now)
+                if head.retries > self.MAX_RETRIES:
+                    self._fail(TimeoutError("too many retransmissions"))
+
+        if self._fin_sent and not self._fin_acked and self.unacked:
+            if now - self.unacked[0].last_sent > 8.0:
+                self._closed_event.set()
+
+        if now - self.last_activity > self.IDLE_TIMEOUT:
+            self._fail(TimeoutError("connection idle for too long"))
+            self.abort()
+
+        if self._error is not None:
+            self._teardown()
+
+    def _on_icmp_unreachable(self) -> None:
+        self._fail(ConnectionError(f"{self.dst_ip} is unreachable"))
+        self.abort()
+
+
+class WarpIPStack:
+    """Minimal userspace IPv4/TCP endpoint on top of the WARP tunnel."""
+
+    def __init__(
+        self,
+        tunnel: WireGuardTunnel,
+        local_ip: str,
+        *,
+        mtu: int = 1280,
+        logger: Optional[_WarpLogger] = None,
+    ) -> None:
+        self.tunnel = tunnel
+        self.local_ip = local_ip
+        self.local_ip_bytes = ipv4_to_bytes(local_ip)
+        self.mtu = mtu
+        self.mss = mtu - 40
+        self.tcp: dict = {}
+        self._port_counter = 20000 + (os.getpid() % 20000)
+        self._timer_task: Optional[asyncio.Task] = None
+        self._closed = False
+        self.log = logger or _WarpLogger(RelayLogger(False))
+
+    def start(self) -> None:
+        self.tunnel.on_ip = self._on_ip
+        self._timer_task = asyncio.create_task(self._timer_loop())
+
+    async def stop(self) -> None:
+        self._closed = True
+        if self._timer_task is not None:
+            self._timer_task.cancel()
+            try:
+                await self._timer_task
+            except Exception:
+                pass
+        for conn in list(self.tcp.values()):
+            conn.abort()
+
+    def poke_all(self) -> None:
+        """Kick every stalled TCP connection (called when the tunnel reconnects)."""
+        now = time.monotonic()
+        for conn in list(self.tcp.values()):
+            try:
+                conn.poke(now)
+            except Exception:
+                pass
+
+    def _next_port(self) -> int:
+        used = {key[2] for key in self.tcp}
+        for _ in range(60000):
+            self._port_counter += 1
+            if self._port_counter > 65000:
+                self._port_counter = 20000
+            if self._port_counter not in used:
+                return self._port_counter
+        raise RuntimeError("no free source port")
+
+    def _forget(self, conn: TcpConnection) -> None:
+        self.tcp.pop(conn.key, None)
+
+    def _send_tcp(self, dst_ip: bytes, segment: bytes) -> None:
+        packet = ipv4_pack(self.local_ip_bytes, dst_ip, IPPROTO_TCP, segment)
+        self.tunnel.send_ip(packet)
+
+    # -------------------------------------------------------------- inbound
+    def _on_ip(self, raw: bytes) -> None:
+        parsed = ipv4_parse(raw)
+        if parsed is None:
+            return
+        src, _dst, proto, payload = parsed
+        if proto == IPPROTO_TCP:
+            self._on_tcp(src, payload)
+        elif proto == IPPROTO_ICMP:
+            self._on_icmp(payload)
+
+    def _on_tcp(self, src: bytes, payload: bytes) -> None:
+        seg = tcp_parse(payload)
+        if seg is None:
+            return
+        src_ip = bytes_to_ipv4(src)
+        conn = self.tcp.get((src_ip, seg.sport, seg.dport))
+        if conn is None:
+            # nothing listening: tell the peer to go away
+            if not seg.flags & TCP_RST:
+                reset = tcp_pack(
+                    seg.dport,
+                    seg.sport,
+                    seg.ack if seg.flags & TCP_ACK else 0,
+                    (seg.seq + len(seg.payload) + (1 if seg.flags & TCP_SYN else 0))
+                    & SEQ_MASK,
+                    TCP_RST | (TCP_ACK if seg.flags & TCP_ACK else 0),
+                    0,
+                    self.local_ip_bytes,
+                    src,
+                )
+                self._send_tcp(src, reset)
+            return
+        try:
+            conn._on_segment(seg)
+        except Exception:
+            self.log.debug("error while handling a TCP segment")
+
+    def _on_icmp(self, payload: bytes) -> None:
+        # destination unreachable: fail the matching TCP connection fast
+        if len(payload) < 8 or payload[0] != 3 or len(payload) < 8 + IPV4_HEADER_LEN + 8:
+            return
+        inner = ipv4_parse(payload[8:])
+        if inner is None or inner[2] != IPPROTO_TCP:
+            return
+        seg = tcp_parse(inner[3])
+        if seg is None:
+            return
+        conn = self.tcp.get((bytes_to_ipv4(inner[1]), seg.dport, seg.sport))
+        if conn is not None:
+            conn._on_icmp_unreachable()
+
+    # ------------------------------------------------------------- outbound
+    async def tcp_connect(self, ip: str, port: int, timeout: float = 10.0) -> TcpConnection:
+        if self._closed:
+            raise RuntimeError("stack is closed")
+        conn = TcpConnection(self, ip, port, self._next_port())
+        self.tcp[conn.key] = conn
+        try:
+            await conn.connect(timeout)
+        except BaseException:
+            conn._teardown()
+            raise
+        return conn
+
+    async def _timer_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(TCP_TIMER_INTERVAL)
+                now = time.monotonic()
+                for conn in list(self.tcp.values()):
+                    if conn.state == TCP_CLOSED:
+                        continue
+                    try:
+                        conn._on_timer(now)
+                    except Exception:
+                        self.log.debug("connection timer failed")
+        except asyncio.CancelledError:
+            pass
+
+
+class Socks5Server:
+    """asyncio SOCKS5 (RFC 1928) server bridged onto the userspace TCP stack.
+
+    Only CONNECT is implemented (what httpx/socksio uses); UDP ASSOCIATE is
+    answered with "command not supported".  Hostnames are resolved on the
+    host, so the tunnel only carries the TCP stream itself.
+    """
+
+    def __init__(
+        self,
+        stack: WarpIPStack,
+        host: str,
+        port: int,
+        *,
+        connect_timeout: float = 15.0,
+        logger: Optional[_WarpLogger] = None,
+    ) -> None:
+        self.stack = stack
+        self.host = host
+        self.port = port
+        self.connect_timeout = connect_timeout
+        self.log = logger or _WarpLogger(RelayLogger(False))
+        self._server: Optional[asyncio.AbstractServer] = None
+        self.active = 0
+        self.total = 0
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, self.host, self.port)
+        self.log.info("built-in SOCKS5 listening on %s:%d", self.host, self.port)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            try:
+                await self._server.wait_closed()
+            except Exception:
+                pass
+            self._server = None
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connection: Optional[TcpConnection] = None
+        target = "?"
+        try:
+            header = await reader.readexactly(2)
+            if header[0] != 5:
+                return
+            await reader.readexactly(header[1])
+            writer.write(bytes((5, 0x00)))
+            await writer.drain()
+
+            request = await reader.readexactly(4)
+            command, atyp = request[1], request[3]
+            if atyp == 0x01:
+                host = ".".join(str(byte) for byte in await reader.readexactly(4))
+            elif atyp == 0x03:
+                length = (await reader.readexactly(1))[0]
+                host = (await reader.readexactly(length)).decode("utf-8", "replace")
+            else:
+                await self._reply(writer, 0x08)
+                return
+            port = struct.unpack("!H", await reader.readexactly(2))[0]
+            target = f"{host}:{port}"
+            if command != 0x01:
+                await self._reply(writer, 0x07)
+                return
+
+            address = await self._resolve(host)
+            if address is None:
+                await self._reply(writer, 0x04)
+                return
+            try:
+                connection = await self.stack.tcp_connect(
+                    address, port, timeout=self.connect_timeout
+                )
+            except TimeoutError:
+                await self._reply(writer, 0x06)
+                return
+            except (ConnectionRefusedError, ConnectionResetError):
+                await self._reply(writer, 0x05)
+                return
+            except (OSError, ConnectionError):
+                self.log.debug("CONNECT %s failed", target)
+                await self._reply(writer, 0x03)
+                return
+
+            await self._reply(writer, 0x00)
+            self.active += 1
+            self.total += 1
+            self.log.debug("CONNECT %s", target)
+            await self._relay(reader, writer, connection)
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        except Exception as exc:
+            self.log.debug("unexpected SOCKS5 error for %s: %s", target, exc)
+        finally:
+            if connection is not None:
+                connection.abort()
+                self.active = max(0, self.active - 1)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _resolve(self, host: str) -> Optional[str]:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            return host
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(
+                host, None, family=socket.AF_INET, type=socket.SOCK_STREAM
+            )
+        except OSError:
+            return None
+        if not infos:
+            return None
+        return str(infos[0][4][0])
+
+    @staticmethod
+    async def _reply(writer: asyncio.StreamWriter, code: int) -> None:
+        writer.write(bytes((5, code, 0x00, 0x01)) + b"\x00\x00\x00\x00" + b"\x00\x00")
+        try:
+            await writer.drain()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+    async def _relay(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        connection: TcpConnection,
+    ) -> None:
+        async def upstream() -> None:
+            try:
+                while True:
+                    data = await reader.read(65536)
+                    if not data:
+                        break
+                    await connection.send(data)
+            finally:
+                await connection.close()
+
+        async def downstream() -> None:
+            while True:
+                data = await connection.recv(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+
+        tasks = [asyncio.create_task(upstream()), asyncio.create_task(downstream())]
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            for task in list(done) + list(pending):
+                try:
+                    task.exception()
+                except Exception:
+                    pass
+        finally:
+            connection.abort()
+
+
+# ---------------------------------------------------------------------------
+# Built-in WARP runtime glue.
+# ---------------------------------------------------------------------------
+
+
+def parse_socks5_endpoint(url: str) -> tuple:
+    """Extract (host, port) from a socks5://host:port endpoint URL."""
+    parsed = urlparse(url.strip())
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 25344
+    return host, port
+
+
+def warp_reserved_from_client_id(client_id: str) -> bytes:
+    """The 3 reserved WireGuard header bytes, from the device client_id."""
+    try:
+        raw = base64.b64decode(client_id)
+    except Exception:
+        return b"\x00\x00\x00"
+    return (raw + b"\x00\x00\x00")[:3]
+
+
+def resolve_warp_endpoints(endpoint: str) -> list:
+    """Turn the device endpoint into (ip, port) candidates to race.
+
+    The WARP endpoint (engage.cloudflareclient.com or an anycast IP) listens
+    on UDP 2408 plus a set of alternates the official client tries; racing
+    them the way warp2s5 does makes the tunnel survive networks that only
+    pass some of the ports.
+    """
+    host = "engage.cloudflareclient.com"
+    first_port = 2408
+    if endpoint:
+        text = endpoint.strip()
+        host_text, separator, port_text = text.rpartition(":")
+        if separator and port_text.isdigit():
+            host_text = host_text.strip("[]")
+            if host_text:
+                host = host_text
+            first_port = int(port_text)
+    ports: list = [first_port]
+    for port in WARP_FALLBACK_PORTS:
+        if port not in ports:
+            ports.append(port)
+    addresses: list = []
+    try:
+        infos = socket.getaddrinfo(
+            host, None, family=socket.AF_INET, type=socket.SOCK_DGRAM
+        )
+    except OSError:
+        infos = []
+    for info in infos:
+        address = str(info[4][0])
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        addresses = [host]
+    endpoints: list = []
+    for address in addresses[:2]:
+        for port in ports:
+            endpoints.append((address, port))
+    return endpoints
+
+
+def refresh_warp_client_id(
+    account: dict, state_path: Path, logger: RelayLogger
+) -> dict:
+    """Make sure the account carries the client_id the reserved bytes need.
+
+    Devices registered by older relay versions (v1.5) saved no client_id; the
+    GET /reg/{id} device answer has it, so fetch and persist it once instead
+    of burning a fresh registration.
+    """
+    if account.get("client_id"):
+        return account
+    token = str(account.get("token", ""))
+    device_id = str(account.get("id", ""))
+    if not token or not device_id:
+        logger.warning(
+            "WARP state has no client_id and no token to refresh it; "
+            "the tunnel will send zero reserved header bytes"
+        )
+        return account
+    detail = _warp_api_request("GET", f"/reg/{device_id}", token=token)
+    client_id = ""
+    if detail.status_code == 200:
+        try:
+            client_id = str(detail.json().get("config", {}).get("client_id", ""))
+        except ValueError:
+            client_id = ""
+    if not client_id:
+        logger.warning(
+            "could not refresh the WARP client_id (HTTP %d); the tunnel will "
+            "send zero reserved header bytes",
+            detail.status_code,
+        )
+        return account
+    account = dict(account)
+    account["client_id"] = client_id
+    try:
+        state_path.write_text(json.dumps(account, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(state_path, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        logger.warning("could not update the WARP state file with client_id: %s", exc)
+    logger.info("Refreshed WARP client_id from the device API")
+    return account
+
+
+class BuiltinWarpProxy:
+    """The WARP egress fully in-process, on its own asyncio loop thread.
+
+    Owns the WireGuard tunnel, the userspace TCP stack and the SOCKS5
+    listener that the relay's upstream clients (httpx) connect to.  Fails
+    soft at startup: any bootstrap error is surfaced through ``error`` and
+    WarpManager turns it into a fail-closed WarpError.
+    """
+
+    def __init__(
+        self,
+        account: dict,
+        socks5_host: str,
+        socks5_port: int,
+        logger: RelayLogger,
+        *,
+        connect_timeout: float = 15.0,
+        mtu: int = 1280,
+    ) -> None:
+        self.account = account
+        self.socks5_host = socks5_host
+        self.socks5_port = socks5_port
+        self.connect_timeout = connect_timeout
+        self.mtu = mtu
+        self.log = _WarpLogger(logger)
+        self.error: Optional[str] = None
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tunnel: Optional[WireGuardTunnel] = None
+        self._stack: Optional[WarpIPStack] = None
+        self._socks5: Optional[Socks5Server] = None
+
+    @property
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="exa-warp-builtin", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._bootstrap())
+            loop.run_forever()
+        except Exception as exc:
+            self.error = "%s: %s" % (exc.__class__.__name__, exc)
+            self.log.error("built-in WARP tunnel failed: %s", self.error)
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+    async def _bootstrap(self) -> None:
+        private_key = base64.b64decode(str(self.account["private_key"]))
+        peer_public_key = base64.b64decode(str(self.account["peer_public_key"]))
+        reserved = warp_reserved_from_client_id(str(self.account.get("client_id", "")))
+        if not reserved or reserved == b"\x00\x00\x00":
+            self.log.warning(
+                "WARP device has no usable client_id; sending zero reserved "
+                "header bytes (handshakes may be refused)"
+            )
+        endpoints = resolve_warp_endpoints(str(self.account.get("endpoint", "")))
+        if not endpoints:
+            raise WarpError("cannot resolve any WARP endpoint address")
+        self.log.info(
+            "built-in WARP tunnel: %d candidate endpoint(s), reserved bytes %s",
+            len(endpoints),
+            reserved.hex(),
+        )
+        tunnel = WireGuardTunnel(
+            private_key, peer_public_key, reserved, endpoints, logger=self.log
+        )
+        stack = WarpIPStack(
+            tunnel, str(self.account["address_v4"]), mtu=self.mtu, logger=self.log
+        )
+        socks5 = Socks5Server(
+            stack,
+            self.socks5_host,
+            self.socks5_port,
+            connect_timeout=self.connect_timeout,
+            logger=self.log,
+        )
+        self._tunnel, self._stack, self._socks5 = tunnel, stack, socks5
+        stack.start()
+        await tunnel.start()
+        await socks5.start()
+
+    def stop(self) -> None:
+        loop = self._loop
+        tunnel, stack, socks5 = self._tunnel, self._stack, self._socks5
+        self._tunnel = self._stack = self._socks5 = None
+        if loop is not None and loop.is_running():
+
+            async def _shutdown() -> None:
+                for closer in (socks5, stack, tunnel):
+                    if closer is None:
+                        continue
+                    try:
+                        result = closer.stop()
+                        if asyncio.iscoroutine(result):
+                            await result
+                    except Exception:
+                        pass
+
+            future = asyncio.run_coroutine_threadsafe(_shutdown(), loop)
+            try:
+                future.result(timeout=5.0)
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
 class WarpManager:
     """Owns the WARP egress lifecycle: account, profile, helper, verification.
 
     Mirrors the jobs opencode2api keeps in internal/warp (device registration,
     exit verification, an exit pool) reduced to the single exit this relay
-    needs: register once, write a WireGuard profile, keep a userspace
-    WireGuard-to-SOCKS5 helper running, and verify its exit before the route
-    is trusted.
+    needs: register once, write a WireGuard profile, run the tunnel (the
+    built-in pure-Python runtime by default, an external helper binary when
+    warp_helper names one), and verify the exit before the route is trusted.
     """
 
     def __init__(self, config: dict[str, Any], logger: RelayLogger) -> None:
         self.config = config
         self.logger = logger
         self._process: Optional[subprocess.Popen] = None
+        self._builtin: Optional[BuiltinWarpProxy] = None
 
     @property
     def socks5_url(self) -> str:
@@ -1917,11 +3711,24 @@ class WarpManager:
         egress.
         """
         socks5_url = self.socks5_url
-        if self._process is None and bool(self.config["warp_spawn"]):
+        if (
+            self._process is None
+            and self._builtin is None
+            and bool(self.config["warp_spawn"])
+        ):
             self._start_helper()
         timeout = float(self.config["warp_startup_timeout"])
         deadline = time.monotonic() + timeout
         while True:
+            if self._builtin is not None:
+                if self._builtin.error:
+                    raise WarpError(
+                        "built-in WARP tunnel failed: %s" % self._builtin.error
+                    )
+                if not self._builtin.is_alive:
+                    raise WarpError(
+                        "built-in WARP tunnel thread exited unexpectedly"
+                    )
             ok, description = verify_warp_exit(
                 socks5_url, str(self.config["warp_verify_url"]), timeout=15.0
             )
@@ -1947,7 +3754,55 @@ class WarpManager:
                 )
             time.sleep(1.0)
 
+    @staticmethod
+    def _prefer_builtin(helper: str) -> bool:
+        """True when no external helper binary should be spawned.
+
+        "builtin" (the new default) always uses the in-process tunnel.  The
+        legacy default "wireproxy" falls back to the built-in tunnel when the
+        binary is not installed instead of failing the relay; naming a real
+        helper path still spawns it exactly as in v1.5.
+        """
+        if not helper or helper.lower() in {"builtin", "internal", "python"}:
+            return True
+        if helper.lower() == "wireproxy" and shutil.which(helper) is None:
+            return True
+        return False
+
+    def _start_builtin(self) -> None:
+        """Bring up the pure-Python WARP tunnel (WireGuard + TCP + SOCKS5)."""
+        if self._builtin is not None:
+            return
+        if not CRYPTOGRAPHY_AVAILABLE:
+            raise WarpError(
+                "the built-in WARP tunnel needs the cryptography package "
+                "(X25519 and ChaCha20-Poly1305). Install it with: "
+                "python -m pip install cryptography"
+            )
+        state_path = Path(str(self.config["warp_state_file"])).expanduser()
+        account = register_warp_account(state_path, self.logger)
+        account = refresh_warp_client_id(account, state_path, self.logger)
+        # The WireGuard profile is still written for wg-quick/wireproxy style
+        # runtimes and for debugging; the built-in tunnel does not need it.
+        write_warp_config(
+            account, Path(str(self.config["warp_config_file"])).expanduser()
+        )
+        host, port = parse_socks5_endpoint(self.socks5_url)
+        proxy = BuiltinWarpProxy(account, host, port, self.logger)
+        proxy.start()
+        self._builtin = proxy
+        self.logger.info(
+            "Starting built-in WARP tunnel (userspace WireGuard + TCP + "
+            "SOCKS5) on %s:%d",
+            host,
+            port,
+        )
+
     def _start_helper(self) -> None:
+        helper = str(self.config["warp_helper"]).strip()
+        if self._prefer_builtin(helper):
+            self._start_builtin()
+            return
         account = register_warp_account(
             Path(str(self.config["warp_state_file"])).expanduser(), self.logger
         )
@@ -1982,12 +3837,10 @@ class WarpManager:
             ) from exc
 
     def close(self) -> None:
-        """Stop the helper process, if the relay spawned one."""
+        """Stop the external helper process and/or the built-in tunnel."""
         process = self._process
         self._process = None
-        if process is None:
-            return
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             process.terminate()
             try:
                 process.wait(timeout=5.0)
@@ -1997,7 +3850,12 @@ class WarpManager:
                     process.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     pass
-        self.logger.info("WARP helper stopped")
+            self.logger.info("WARP helper stopped")
+        proxy = self._builtin
+        self._builtin = None
+        if proxy is not None:
+            proxy.stop()
+            self.logger.info("built-in WARP tunnel stopped")
 
 
 # Word pool for randomized probe queries; dev-flavored terms so the traffic
@@ -2401,7 +4259,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Route upstream traffic through a Cloudflare WARP egress (the "
         "opencode2api approach): register a WARP device, write a WireGuard "
-        "profile and drive a local userspace WireGuard-to-SOCKS5 helper",
+        "profile and run the built-in userspace tunnel (no external helper)",
     )
     parser.add_argument(
         "--no-warp",
@@ -2412,7 +4270,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.set_defaults(warp=None)
     parser.add_argument(
         "--warp-helper",
-        help="WARP helper binary (default: wireproxy resolved from PATH)",
+        help="WARP helper binary (default: the built-in pure-Python tunnel; "
+        "set a wireproxy-style executable to spawn it instead)",
     )
     parser.add_argument(
         "--warp-socks5",
@@ -2720,11 +4579,27 @@ class PanelTui:
     def _toggle_cloudflare(self) -> None:
         with self._lock:
             new_value = not bool(self.config["cloudflare_fingerprint"])
+            trial = dict(self.config)
+            trial["cloudflare_fingerprint"] = new_value
+            trial["warp_enabled"] = new_value
+            if new_value:
+                # The two fingerprints are mutually exclusive header sets.
+                trial["opencode_fingerprint"] = False
+        try:
+            routes = collect_routes(trial, self.logger, self.warp_manager)
+        except (ConfigError, WarpError) as exc:
+            self.logger.error("cloudflare+warp toggle failed: %s", exc)
+            return
+        with self._lock:
             self.config["cloudflare_fingerprint"] = new_value
+            self.config["warp_enabled"] = new_value
             if new_value:
                 self.config["opencode_fingerprint"] = False
+        self.relay.set_routes(routes)
         self.logger.info(
-            "Cloudflare browser fingerprint -> %s", "on" if new_value else "off"
+            "cloudflare+warp -> %s, %d route(s) active",
+            "on" if new_value else "off",
+            len(routes),
         )
 
     def _toggle_foxyproxy(self) -> None:
