@@ -1,0 +1,25 @@
+### Environment and secrets ###
+.env
+.env.local
+*.env
+
+
+### Python ###
+__pycache__/
+*.py[cod]
+
+### Build outputs ###
+build/
+dist/
+
+### IDEs and platforms ###
+.idea/
+.vscode/
+.DS_Store
+
+### Docker runtime data ###
+data/exa-proxy.config.json
+data/exa-proxy.config.json.tmp
+data/exa-warp.account.json
+data/exa-warp.account.json.*
+data/exa-warp.conf
