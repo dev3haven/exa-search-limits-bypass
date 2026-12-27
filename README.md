@@ -275,8 +275,11 @@ The project ships a lightweight Alpine Dockerfile, a Compose stack, and a GitHub
 Build the image locally:
 
 ```sh
-docker build -t exa-search-limits-bypass:1.7.4 .
+docker build -t exa-search-limits-bypass:1.2.0 .
 ```
+
+The image tag matches the published Docker image release version, while the
+relay script inside reports its own `RELAY_VERSION` independently.
 
 The image exposes port `8947` and declares `/data` as a volume. The entrypoint is `python -u /app/exa-search-limits-bypass.py` with `--no-tui` by default.
 
