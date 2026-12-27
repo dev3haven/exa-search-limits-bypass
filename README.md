@@ -272,14 +272,17 @@ The project ships a lightweight Alpine Dockerfile, a Compose stack, and a GitHub
 
 ### Docker image
 
-Build the image locally:
+Pull the published image or build it locally:
 
 ```sh
-docker build -t exa-search-limits-bypass:1.2.0 .
+docker pull ghcr.io/dev3haven/exa-search-limits-bypass:1.2.0
+docker build -t ghcr.io/dev3haven/exa-search-limits-bypass:1.2.0 .
 ```
 
-The image tag matches the published Docker image release version, while the
-relay script inside reports its own `RELAY_VERSION` independently.
+The image tag matches the published GitHub Container Registry image release
+version, while the relay script inside reports its own `RELAY_VERSION`
+independently. `docker compose up` pulls the published image; pass `--build` to
+use a local build with the same tag.
 
 The image exposes port `8947` and declares `/data` as a volume. The entrypoint is `python -u /app/exa-search-limits-bypass.py` with `--no-tui` by default.
 
