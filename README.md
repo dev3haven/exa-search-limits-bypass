@@ -133,8 +133,11 @@ Relay notes for OpenCode:
   FoxyProxy or another non-blocked exit instead.
 - OpenCode `websearch` has an independent per-IP limit on the hosted Exa MCP
   free tier (about 2 requests per second and 50 `tools/call` requests per day
-  per IP). Retries on 429 use the standard retry path; spread load across
-  independent FoxyProxy exits or supply an Exa API key for higher limits.
+  per IP). Exa reports the limit as HTTP 429 or inside an HTTP 200 MCP tool
+  result (`isError: true`, `_meta["ai.exa/rateLimited"]: true`); both forms
+  cool the route down for `rate_limit_cooldown_seconds` and fail over to the
+  next ready route within the same request. Spread load across independent
+  FoxyProxy exits or supply an Exa API key for higher limits.
 
 ## FoxyProxy usage
 
@@ -251,10 +254,17 @@ Cloudflare account, login, Exa API key, or OAuth is used for WARP itself.
   an authenticated Exa API key/OAuth path when allowed by Exa's regional
   policy. Reference discussions: `exa-labs/exa-mcp-server` issues `#414` and
   `#446`, and Exa MCP docs on keyless IPv4 access.
+- Exa can return its free-tier rate limit inside an HTTP 200 MCP tool result
+  (`isError: true`, `_meta["ai.exa/rateLimited"]: true`) as well as HTTP 429.
+  With `auto_failover` enabled, the route is cooled down for
+  `rate_limit_cooldown_seconds` and the same request fails over to the next
+  ready route; a WARP route rotates its exit instead. If every route is cooling
+  down, the real upstream answer is returned without hanging.
 - Probe mode uses the same `perform()` retry and rotation path as relayed
-  requests. With unlimited defaults a probe against a fully blocked path will
-  keep rotating; stop it with `S` in the TUI or Ctrl+C in the console, or set
-  a finite `--warp-rotation-attempts` value.
+  requests, and classifies HTTP 200 tool-level rate limits as `limited`. With
+  unlimited defaults a probe against a fully blocked path will keep rotating;
+  stop it with `S` in the TUI or Ctrl+C in the console, or set a finite
+  `--warp-rotation-attempts` value.
 
 ## Docker, Compose and CI
 
@@ -292,7 +302,7 @@ FoxyProxy is disabled by default (`EXA_RELAY_FOXYPROXY_ENABLED=false`, `EXA_RELA
 - enable it together with the native route in `auto` mode: `EXA_RELAY_FOXYPROXY_ENABLED=true`; or
 - select a preset mode with `EXA_RELAY_ROUTING_MODE=foxyproxy_only` (FoxyProxy routes only) or `EXA_RELAY_ROUTING_MODE=foxyproxy_warp` (FoxyProxy plus anonymous WARP routes). Preset modes disable the native IP route and require at least one active HTTP or SOCKS5 proxy in the file.
 
-All script configuration keys are exposed in `compose.yaml` as `EXA_RELAY_<UPPER_KEY>` environment variables with their default values, for example `EXA_RELAY_LISTEN`, `EXA_RELAY_TARGET`, `EXA_RELAY_ROUTING_MODE`, `EXA_RELAY_USE_NATIVE_IP`, `EXA_RELAY_FOXYPROXY_ENABLED`, `EXA_RELAY_FOXYPROXY_PATHS`, `EXA_RELAY_USER_AGENT`, `EXA_RELAY_USER_AGENTS`, `EXA_RELAY_ATTEMPTS`, `EXA_RELAY_RETRY_STATUSES`, `EXA_RELAY_WARP_ENABLED`, `EXA_RELAY_WARP_ROTATE`, `EXA_RELAY_WARP_ROTATION_ATTEMPTS`, `EXA_RELAY_PROBE_COUNT`, and `EXA_RELAY_VERBOSE`. Every entry is written as `${EXA_RELAY_<KEY>:-<default>}`, so any value can be overridden from the host environment or a `.env` file while keeping the default visible in the Compose file. Nullable settings (`EXA_RELAY_USER_AGENT_FILE`, `EXA_RELAY_OPENCODE_USER_AGENT`, `EXA_RELAY_EXA_API_KEY`) accept an empty value and are stored as `null` in the config.
+All script configuration keys are exposed in `compose.yaml` as `EXA_RELAY_<UPPER_KEY>` environment variables with their default values, for example `EXA_RELAY_LISTEN`, `EXA_RELAY_TARGET`, `EXA_RELAY_ROUTING_MODE`, `EXA_RELAY_USE_NATIVE_IP`, `EXA_RELAY_FOXYPROXY_ENABLED`, `EXA_RELAY_FOXYPROXY_PATHS`, `EXA_RELAY_USER_AGENT`, `EXA_RELAY_USER_AGENTS`, `EXA_RELAY_ATTEMPTS`, `EXA_RELAY_RETRY_STATUSES`, `EXA_RELAY_AUTO_FAILOVER`, `EXA_RELAY_RATE_LIMIT_COOLDOWN_SECONDS`, `EXA_RELAY_WARP_ENABLED`, `EXA_RELAY_WARP_ROTATE`, `EXA_RELAY_WARP_ROTATION_ATTEMPTS`, `EXA_RELAY_PROBE_COUNT`, and `EXA_RELAY_VERBOSE`. Every entry is written as `${EXA_RELAY_<KEY>:-<default>}`, so any value can be overridden from the host environment or a `.env` file while keeping the default visible in the Compose file. Nullable settings (`EXA_RELAY_USER_AGENT_FILE`, `EXA_RELAY_OPENCODE_USER_AGENT`, `EXA_RELAY_EXA_API_KEY`) accept an empty value and are stored as `null` in the config.
 
 Useful Compose overrides:
 
@@ -332,6 +342,8 @@ Frequently used keys:
 | `warp_rotate` | `true` | Rotate to a fresh anonymous WARP device on WARP failures. |
 | `warp_rotation_attempts` | `0` | WARP rotation budget; `0` means unlimited. |
 | `attempts` | `0` | Upstream attempt budget; `0` means unlimited. |
+| `auto_failover` | `true` | Fail over refused routes and Exa free MCP rate limits to another ready route. |
+| `rate_limit_cooldown_seconds` | `60.0` | Seconds a route is parked after Exa reports its free MCP rate limit; `0` disables the cooldown while keeping same-request failover. |
 | `retry_statuses` | `[429, 500, 502, 503, 504]` | Statuses retried through the standard path. |
 | `retry_methods` | `[GET, HEAD, POST, OPTIONS]` | Methods eligible for response retries; POST is required for MCP. |
 | `probe_count` | `50` | Number of `web_search_exa` calls in probe mode. |
@@ -350,9 +362,13 @@ Run `python exa-search-limits-bypass.py --help` for the full CLI list.
   by Exa's WAF. Rotating WARP IPs may not help on Cloudflare ASN 13335 or a
   blocked region. Use a FoxyProxy exit in an allowed region in
   `foxyproxy_only` mode.
-- **HTTP 429 or JSON-RPC rate-limit errors:** Exa's keyless MCP tier limits
-  `tools/call` per client IP. Reduce request rate, use multiple independent
-  proxy exits, or configure an Exa API key.
+- **HTTP 429 or free MCP rate-limit tool results:** Exa's keyless MCP tier
+  limits `tools/call` per client IP and reports the limit as HTTP 429, a
+  JSON-RPC error, or an HTTP 200 MCP tool result with `isError: true` and
+  `_meta["ai.exa/rateLimited"]: true`. The relay cools the route down for
+  `rate_limit_cooldown_seconds` and fails over within the same request. If
+  every route is limited, reduce request rate, use multiple independent proxy
+  exits, or configure an Exa API key.
 - **FoxyProxy file rejected:** confirm the file exists, is valid FoxyProxy
   Standard JSON (`data`, `proxies`, or a root array), and contains active
   HTTP/SOCKS5 entries. Use `--verbose` or the TUI log to see the exact error.
