@@ -224,6 +224,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "exa_api_key": None,
     "force_ip_family": "ipv4",
     "auto_failover": True,
+    # Seconds a route is parked after Exa reports its free MCP rate limit;
+    # 0 disables the cooldown while keeping same-request failover.
+    "rate_limit_cooldown_seconds": 60.0,
     "warp_enabled": False,
     "warp_helper": "builtin",
     "warp_socks5": "socks5://127.0.0.1:25344",
@@ -285,6 +288,86 @@ def is_cloudflare_block_page(content: bytes) -> bool:
     """
     head = content[:4096].lower().lstrip()
     return head.startswith(b"<!doctype html") and b"cloudflare" in head
+
+
+EXA_FREE_MCP_RATE_LIMIT_MARKER = "hit exa's free mcp rate limit"
+EXA_RATE_LIMITED_META_KEY = "ai.exa/rateLimited"
+EXA_FREE_MCP_RATE_LIMIT_MARKER_BYTES = EXA_FREE_MCP_RATE_LIMIT_MARKER.encode("ascii")
+EXA_RATE_LIMITED_META_KEY_BYTES = EXA_RATE_LIMITED_META_KEY.lower().encode("ascii")
+
+
+def _json_is_exa_free_mcp_rate_limit(payload: Any) -> bool:
+    if isinstance(payload, list):
+        return any(_json_is_exa_free_mcp_rate_limit(item) for item in payload)
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if isinstance(error, dict):
+        message = error.get("message")
+        if (
+            isinstance(message, str)
+            and EXA_FREE_MCP_RATE_LIMIT_MARKER in message.lower()
+        ):
+            return True
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        result = payload
+    meta = result.get("_meta")
+    if (
+        isinstance(meta, dict)
+        and meta.get(EXA_RATE_LIMITED_META_KEY) is True
+    ):
+        return True
+    if result.get("isError") is True:
+        items = result.get("content")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                text = item.get("text")
+                if (
+                    isinstance(text, str)
+                    and EXA_FREE_MCP_RATE_LIMIT_MARKER in text.lower()
+                ):
+                    return True
+    return False
+
+
+def is_exa_free_mcp_rate_limit(content: bytes) -> bool:
+    """Recognize Exa's free MCP rate limit inside an HTTP 200 MCP reply.
+
+    Exa reports tool-level exhaustion in two shapes: an HTTP 429 JSON-RPC
+    error, or an HTTP 200 JSON/SSE tool result flagged with isError plus
+    _meta["ai.exa/rateLimited"]. The relay must catch both so it can fail
+    over to another exit instead of handing the limit notice to the client.
+    """
+    if not content:
+        return False
+    lower = content.lower()
+    if (
+        EXA_FREE_MCP_RATE_LIMIT_MARKER_BYTES not in lower
+        and EXA_RATE_LIMITED_META_KEY_BYTES not in lower
+    ):
+        return False
+    text = content.decode("utf-8", errors="replace")
+    candidates = [text.strip()]
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        payload = stripped[5:].strip()
+        if payload and payload != "[DONE]":
+            candidates.append(payload)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if _json_is_exa_free_mcp_rate_limit(parsed):
+            return True
+    return False
 
 
 def discover_local_address(family_name: str) -> Optional[str]:
@@ -407,7 +490,10 @@ TUI_HELP: dict[str, list[str]] = {
         "  exa_api_key  Injected as x-api-key on requests carrying no client auth;",
         "               cures JSON 401/403 auth-gate answers and raises your limits.",
         "  auto_failover  Routes answering with a Cloudflare block page (or a keyless",
-        "               JSON 401/403) are dropped from rotation automatically;",
+        "               JSON 401/403) are dropped from rotation automatically; routes",
+        "               returning Exa's free MCP rate limit (HTTP 429 or HTTP 200 tool",
+        "               result with isError/ai.exa/rateLimited) cool down for",
+        "               rate_limit_cooldown_seconds and the request fails over at once;",
         "               anonymous WARP exits rotate until a positive answer.",
         "  probe        Randomized keyless web_search_exa calls against the free tier",
         "               (free tier defaults: 50/day, 2 QPS; only tools/call",
@@ -456,8 +542,12 @@ TUI_HELP: dict[str, list[str]] = {
         "  exa_api_key  Подставляется как x-api-key в запросы без клиентской авторизации;",
         "               лечит JSON 401/403 и поднимает ваши лимиты.",
         "  auto_failover  Маршруты с Cloudflare block page (или keyless JSON 401/403)",
-        "               автоматически выводятся из ротации; анонимные WARP-выходы",
-        "               ротируются до положительного ответа.",
+        "               автоматически выводятся из ротации; маршруты с лимитом",
+        "               бесплатного Exa MCP (HTTP 429 или HTTP 200 tool result с isError/",
+        "               ai.exa/rateLimited) ставятся на паузу на",
+        "               rate_limit_cooldown_seconds, запрос сразу передаётся другому",
+        "               маршруту; анонимные WARP-выходы ротируются до положительного",
+        "               ответа.",
         "  probe        Случайные keyless-вызовы web_search_exa для проверки free tier",
         "               (лимиты free tier: 50/сутки, 2 QPS; лимитируется только",
         "               tools/call). Всегда отправляют набор заголовков OpenCode v2 и",
@@ -599,9 +689,12 @@ class RoutePool:
     """Round-robin route selection with automatic failover.
 
     Routes that the upstream provably refuses (Cloudflare HTML block page,
-    or a keyless JSON 401/403) are marked blocked and skipped. When every
-    route is blocked the pool falls back to cycling all of them: there is
-    nothing better left, and the caller keeps receiving fresh evidence.
+    or a keyless JSON 401/403) are marked blocked and skipped. Routes that
+    report Exa's free MCP rate limit are cooled down for a bounded time and
+    skipped while a ready route exists. When every route is blocked the pool
+    falls back to cycling all of them; when every route is cooling down it
+    cycles the non-blocked routes: there is nothing better left, and the
+    caller keeps receiving fresh evidence.
     """
 
     def __init__(self, routes: list[Route]) -> None:
@@ -610,15 +703,33 @@ class RoutePool:
         self._routes = list(routes)
         self._index = 0
         self._blocked: set[str] = set()
+        self._cooldown_until: dict[str, float] = {}
         self._lock = threading.Lock()
+
+    def _ready_unlocked(self, now: float) -> list[Route]:
+        return [
+            route
+            for route in self._routes
+            if route.label not in self._blocked
+            and self._cooldown_until.get(route.label, 0.0) <= now
+        ]
 
     def next(self) -> Route:
         with self._lock:
-            active = [r for r in self._routes if r.label not in self._blocked]
-            pool = active if active else self._routes
+            pool = self._ready_unlocked(time.monotonic())
+            if not pool:
+                active = [
+                    r for r in self._routes if r.label not in self._blocked
+                ]
+                pool = active if active else self._routes
             route = pool[self._index % len(pool)]
             self._index = (self._index + 1) % len(pool)
             return route
+
+    def ready_routes(self) -> list[Route]:
+        """Return routes that are neither blocked nor cooling down."""
+        with self._lock:
+            return self._ready_unlocked(time.monotonic())
 
     def mark_blocked(self, label: str) -> bool:
         """Mark a route blocked; True when this call changed the state."""
@@ -627,6 +738,27 @@ class RoutePool:
                 return False
             self._blocked.add(label)
             return True
+
+    def mark_rate_limited(self, label: str, cooldown_seconds: float) -> bool:
+        """Park a route for a cooldown; True when this call started it."""
+        cooldown = float(cooldown_seconds)
+        if cooldown <= 0:
+            return False
+        with self._lock:
+            now = time.monotonic()
+            previous = self._cooldown_until.get(label, 0.0)
+            cooling = previous > now
+            new_until = now + cooldown
+            if cooling and previous >= new_until:
+                return False
+            self._cooldown_until[label] = new_until
+            return not cooling
+
+    def clear_rate_limit(self, label: str) -> bool:
+        """Remove a cooldown; True when the route was cooling down."""
+        with self._lock:
+            until = self._cooldown_until.pop(label, None)
+            return until is not None and until > time.monotonic()
 
     def replace(self, route: Route, active: bool = True) -> None:
         """Replace a route with the same label (or append it) atomically.
@@ -644,11 +776,22 @@ class RoutePool:
                 self._routes.append(route)
             if active:
                 self._blocked.discard(route.label)
+                self._cooldown_until.pop(route.label, None)
 
     @property
     def blocked_labels(self) -> list[str]:
         with self._lock:
             return sorted(self._blocked)
+
+    @property
+    def rate_limited_labels(self) -> list[str]:
+        with self._lock:
+            now = time.monotonic()
+            return sorted(
+                label
+                for label, until in self._cooldown_until.items()
+                if until > now
+            )
 
     @property
     def routes(self) -> list[Route]:
@@ -1067,17 +1210,24 @@ class ExaMcpRelay:
             blocked = self._note_route_result(
                 route, status, content, client_headers
             )
-            if not blocked:
-                return last_result
-            active = set(self.route_pool.routes) - {
-                r for r in self.route_pool.routes
-                if r.label in set(self.route_pool.blocked_labels)
-            }
-            if not any(r.label not in attempted for r in active):
-                return last_result
-            self._logger.info(
-                "failing over within the same request to another active route"
-            )
+            if blocked:
+                if not self._has_ready_route(attempted):
+                    return last_result
+                self._logger.info(
+                    "failing over within the same request to another active route"
+                )
+                continue
+            if self._note_rate_limit_result(route, content):
+                if not self._has_ready_route(attempted):
+                    return last_result
+                self._logger.debug(
+                    "route %s hit Exa's free MCP rate limit; failing over "
+                    "within the same request",
+                    route.label,
+                )
+                continue
+            self.route_pool.clear_rate_limit(route.label)
+            return last_result
 
     def _route_refusal_reason(
         self,
@@ -1143,6 +1293,35 @@ class ExaMcpRelay:
                     for route in self.route_pool.routes
                     if route.label not in set(self.route_pool.blocked_labels)
                 ),
+            )
+        return True
+
+    def _has_ready_route(self, attempted: set[str]) -> bool:
+        """True when the pool has a ready route not yet tried by this request."""
+        return any(
+            route.label not in attempted
+            for route in self.route_pool.ready_routes()
+        )
+
+    def _note_rate_limit_result(self, route: Route, content: bytes) -> bool:
+        """Cool down a route when Exa reports its free MCP rate limit.
+
+        The limit can arrive as an HTTP 429 JSON-RPC error or inside an HTTP
+        200 MCP tool result flagged with isError and _meta.ai.exa/rateLimited.
+        Returns True when the answer is such a rate limit and the request may
+        fail over to another ready route.
+        """
+        if not bool(self.config["auto_failover"]):
+            return False
+        if not is_exa_free_mcp_rate_limit(content):
+            return False
+        cooldown = float(self.config["rate_limit_cooldown_seconds"])
+        newly_cooling = self.route_pool.mark_rate_limited(route.label, cooldown)
+        if newly_cooling:
+            self._logger.info(
+                "route %s hit Exa's free MCP rate limit; cooling down for %.1fs",
+                route.label,
+                cooldown,
             )
         return True
 
@@ -1232,14 +1411,17 @@ class ExaMcpRelay:
         attempts=0 means unlimited: transport errors, configured retry
         statuses and route-level refusals (Cloudflare block page or keyless
         auth gate) keep cycling until a non-refusal answer arrives or
-        should_stop asks the loop to stop. A failure on the WARP route (or an
-        untagged failure) rotates the WARP exit to a fresh anonymous device
-        when the rotator exists; retryable statuses and transport errors also
-        rotate when possible, otherwise they retry the pool after a short
-        backoff. A refusal from a FoxyProxy route returns the real upstream
-        answer instead of rotating WARP. A positive finite attempts value
-        bounds the upstream requests per call and returns the last real
-        upstream answer (or a 502 transport error body) once exhausted.
+        should_stop asks the loop to stop. Exa's free MCP rate limit inside an
+        HTTP 200 MCP result cools the route down and fails over within the
+        same request; on the WARP route it rotates the exit to a fresh
+        anonymous device when the rotator exists. A failure on the WARP route
+        (or an untagged failure) also rotates the WARP exit; retryable
+        statuses and transport errors rotate when possible, otherwise they
+        retry the pool after a short backoff. A refusal from a FoxyProxy route
+        returns the real upstream answer instead of rotating WARP. A positive
+        finite attempts value bounds the upstream requests per call and
+        returns the last real upstream answer (or a 502 transport error body)
+        once exhausted.
         """
         attempts = int(self.config["attempts"])
         unlimited = attempts <= 0
@@ -1312,6 +1494,33 @@ class ExaMcpRelay:
                     outcome = self._rotate_warp_route(epoch)
                 else:
                     outcome = "unavailable"
+                if outcome == "rotated":
+                    continue
+                if outcome == "unavailable":
+                    return status, headers, content
+                self._logger.debug(
+                    "attempt %d/%s rotation did not produce an exit; retrying",
+                    attempt,
+                    limit_label,
+                )
+                self._sleep_with_stop(self._retry_backoff(attempt), should_stop)
+                continue
+
+            if (
+                bool(self.config["auto_failover"])
+                and is_exa_free_mcp_rate_limit(content)
+                and failed_route in (None, "warp")
+            ):
+                self._logger.debug(
+                    "attempt %d/%s free MCP rate limit on route %s",
+                    attempt,
+                    limit_label,
+                    failed_route or "unknown",
+                )
+                if not unlimited and attempt >= attempts:
+                    return status, headers, content
+                self._check_stop(should_stop)
+                outcome = self._rotate_warp_route(epoch)
                 if outcome == "rotated":
                     continue
                 if outcome == "unavailable":
@@ -1736,6 +1945,14 @@ def validate_config(config: dict[str, Any]) -> None:
         or not 1 <= float(config["timeout_seconds"]) <= 300
     ):
         raise ConfigError("timeout_seconds must be a number from 1 to 300")
+    if (
+        not isinstance(config["rate_limit_cooldown_seconds"], (int, float))
+        or isinstance(config["rate_limit_cooldown_seconds"], bool)
+        or not 0 <= float(config["rate_limit_cooldown_seconds"]) <= 86400
+    ):
+        raise ConfigError(
+            "rate_limit_cooldown_seconds must be a number from 0 to 86400"
+        )
     if (
         not isinstance(config["max_body_mb"], int)
         or isinstance(config["max_body_mb"], bool)
@@ -4967,7 +5184,8 @@ def classify_probe_result(status: int, body: bytes) -> str:
     """Bucket one probe answer so the panel and the summary stay meaningful.
 
     ok         a 2xx MCP answer
-    limited    HTTP 429 or an RPC-level "limit" error (the free tier is spent)
+    limited    HTTP 429, an RPC-level "limit" error, or an HTTP 200 MCP tool
+               result flagged as a free-tier rate limit (the free tier is spent)
     blocked    a Cloudflare HTML block page: the egress IP never reached Exa
                (keyless access requires a direct IPv4 path, and datacenter or
                hosting ranges are WAF-blocked before any auth or MCP logic)
@@ -4988,6 +5206,8 @@ def classify_probe_result(status: int, body: bytes) -> str:
     if status in (401, 403):
         return "auth"
     if b'"error"' in head and b"limit" in head:
+        return "limited"
+    if is_exa_free_mcp_rate_limit(body):
         return "limited"
     if 200 <= status < 300:
         return "ok"
@@ -5246,6 +5466,8 @@ def apply_cli_overrides(
         config["attempts"] = args.attempts
     if args.timeout is not None:
         config["timeout_seconds"] = args.timeout
+    if args.rate_limit_cooldown_seconds is not None:
+        config["rate_limit_cooldown_seconds"] = args.rate_limit_cooldown_seconds
     if args.insecure:
         config["insecure_tls"] = True
     if args.opencode_fingerprint is not None:
@@ -5356,6 +5578,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Maximum upstream attempts per request, 0 = unlimited (default 0)",
     )
     parser.add_argument("--timeout", type=float, help="Upstream timeout in seconds")
+    parser.add_argument(
+        "--rate-limit-cooldown-seconds",
+        type=float,
+        help="Seconds a route is parked after Exa reports its free MCP rate "
+        "limit, 0 disables the cooldown (default 60)",
+    )
     parser.add_argument(
         "--insecure",
         action="store_true",
